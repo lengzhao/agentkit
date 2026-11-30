@@ -30,9 +30,8 @@ type Config struct {
 	LogLevel       string `json:"logLevel,omitempty"`
 }
 type mainRoot struct {
-	cfg   Config
-	call  launch.Invocation
-	bound bool
+	cfg    Config
+	stderr io.Writer
 }
 
 func New(cfg Config) (pluginkit.Runnable, error) {
@@ -40,22 +39,17 @@ func New(cfg Config) (pluginkit.Runnable, error) {
 	return &mainRoot{cfg: cfg}, nil
 }
 func (m *mainRoot) SetInvocation(call launch.Invocation) {
-	call.Args = append([]string(nil), call.Args...)
-	if call.Out == nil {
-		call.Out = io.Discard
+	m.stderr = call.Err
+	if m.stderr == nil {
+		m.stderr = io.Discard
 	}
-	if call.Err == nil {
-		call.Err = io.Discard
-	}
-	m.call = call
-	m.bound = true
 }
 func (m *mainRoot) Run(parent context.Context) error {
-	if !m.bound {
+	if m.stderr == nil {
 		return errors.New("agentkit main requires launch.RunMain invocation binding")
 	}
-	defer func() { m.call = launch.Invocation{}; m.bound = false }()
-	logger := NewLogger(m.cfg.LogLevel, m.call.Err)
+	defer func() { m.stderr = nil }()
+	logger := NewLogger(m.cfg.LogLevel, m.stderr)
 	if parent == nil {
 		return errors.New("nil application context")
 	}
