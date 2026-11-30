@@ -1,0 +1,8 @@
+# Application startup graph, separate from the AgentKit L0/L1 Runner graph.
+main:
+  use: agentkit/app/main
+  config:
+    basePath: config.base.yaml
+    overlayPaths:
+      - presets/coding-smoke.yaml
+    logLevel: info

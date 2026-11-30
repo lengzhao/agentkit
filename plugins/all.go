@@ -7,6 +7,8 @@ import (
 	_ "github.com/lengzhao/agentkit/plugins/acp/sessionrestore"
 	_ "github.com/lengzhao/agentkit/plugins/agent/acpremote"
 	_ "github.com/lengzhao/agentkit/plugins/agent/chain"
+	_ "github.com/lengzhao/agentkit/plugins/app/launcher"
+	_ "github.com/lengzhao/agentkit/plugins/app/main"
 	_ "github.com/lengzhao/agentkit/plugins/approval"
 	_ "github.com/lengzhao/agentkit/plugins/bootstrap"
 	_ "github.com/lengzhao/agentkit/plugins/compaction"

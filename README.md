@@ -172,3 +172,31 @@ Plugins register with `pluginkit.Register(kind, New)`. Constructors use `(Config
 ## License
 
 [MIT](LICENSE)
+
+## Application main entry
+
+The executable now uses PluginKit's `app.Main` with an AgentKit host profile.
+The existing flags, `config` commands and `-manager` mode remain available.
+`--app-config FILE` optionally selects a separate Runnable application graph:
+
+```yaml
+main:
+  use: agentkit/app/main
+  config:
+    basePath: config.base.yaml
+    overlayPaths: [presets/coding-smoke.yaml]
+    logLevel: info
+```
+
+Run it with `agent --app-config main.yaml`. Without this flag, the built-in main
+graph preserves the existing defaults. This is separate from the L0/L1 Runner
+graph: merge, extends, interpolation, disabled-instance pruning and `runner.default`
+selection still use the existing configuration pipeline. Explicit legacy runtime
+flags override built-in main metadata; main values otherwise override environment
+and defaults. `-config ''` remains an explicit empty overlay selection.
+
+The outer main is managed; the inner Runner graph still uses `build.Build` and
+its existing Result/Run/Stop owner. The main plugin creates its local signal
+context, keeps the original independent 3-second Stop budget and warning-only
+stop failures, and does not cause per-node Prepare/Close or duplicate shutdown.
+See [the runnable example](examples/main/README.md).

@@ -105,6 +105,32 @@
 | `compaction` | `[]compaction.Service` |  |
 | `workspace` | `workspace.Service` |  |
 
+## `agentkit/app/launcher`
+
+- 返回类型：`launch.Launcher`
+- 源码：[`runtime/application/launcher/launcher.go`](../runtime/application/launcher/launcher.go)
+
+| config 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `programName` | `string` | — |  |
+| `processLogging` | `bool` | — | ProcessLogging enables the executable-only logging policy on os.Stderr. |
+
+| deps 字段 | 类型 | 说明 |
+|---|---|---|
+| `source`（必填） | `launch.Source` |  |
+
+## `agentkit/app/main`
+
+- 返回类型：`pluginkit.Runnable`
+- 源码：[`runtime/application/main.go`](../runtime/application/main.go)
+
+| config 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `basePath` | `string` | — |  |
+| `overlayPaths` | `[]string` | — |  |
+| `overlayDisplay` | `string` | — | OverlayDisplay preserves the original CLI spelling in config-loaded logs. |
+| `logLevel` | `string` | — |  |
+
 ## `approval/auto-allow`
 
 - 返回类型：`agentkit.Approval`
