@@ -1,8 +1,13 @@
-package main
+package configcommand
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"github.com/lengzhao/agentkit/runtime/application/terminal"
+	"github.com/lengzhao/pluginkit/app/launch"
+	"io"
 	"os"
 	"reflect"
 	"sort"
@@ -15,99 +20,110 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-func runConfig(args []string) {
+func Execute(_ context.Context, call launch.Invocation) error {
+	args := call.Args
+	if call.Out == nil {
+		call.Out = io.Discard
+	}
+	if call.Err == nil {
+		call.Err = io.Discard
+	}
 	if len(args) == 0 {
-		printConfigUsage()
-		os.Exit(2)
+		printConfigUsage(call.Err)
+		return terminal.Silent(2)
 	}
 
 	switch args[0] {
 	case "dump":
-		runConfigDump(args[1:])
+		return runConfigDump(args[1:], call)
 	case "describe":
-		runConfigDescribe(args[1:])
+		return runConfigDescribe(args[1:], call)
 	case "scaffold":
-		runConfigScaffold(args[1:])
+		return runConfigScaffold(args[1:], call)
 	case "validate":
-		runConfigValidate(args[1:])
+		return runConfigValidate(args[1:], call)
 	default:
-		fmt.Fprintf(os.Stderr, "unknown config command %q\n\n", args[0])
-		printConfigUsage()
-		os.Exit(2)
+		fmt.Fprintf(call.Err, "unknown config command %q\n\n", args[0])
+		printConfigUsage(call.Err)
+		return terminal.Silent(2)
 	}
 }
 
-func runConfigDump(args []string) {
-	fs := flag.NewFlagSet("config dump", flag.ExitOnError)
+func runConfigDump(args []string, call launch.Invocation) error {
+	fs := flag.NewFlagSet("config dump", flag.ContinueOnError)
+	fs.SetOutput(call.Err)
 	basePath := fs.String("base", config.DefaultBasePath, "L0 base config YAML path")
 	overlayPath := fs.String("config", config.DefaultOverlayPath, "L1 override YAML path(s), comma-separated; later files win")
 	redact := fs.Bool("redact", true, "redact interpolated secrets (credential refs like env:VAR are kept)")
 	noRedact := fs.Bool("no-redact", false, "print resolved values without redaction")
 	out := fs.String("o", "", "write YAML to file (default stdout)")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: agent config dump [-base path] [-config path] [-redact] [-no-redact] [-o file]\n")
+		fmt.Fprintf(call.Err, "usage: agent config dump [-base path] [-config path] [-redact] [-no-redact] [-o file]\n")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
-		os.Exit(2)
+		return parseFailure(err)
 	}
 
 	opts := config.DumpOptions{Redact: *redact && !*noRedact}
 	raw, err := config.DumpResolvedYAML(*basePath, config.SplitOverlayPaths(*overlayPath), opts)
 	if err != nil {
-		fatal("dump config", err)
+		return terminal.Failure("dump config", err)
 	}
 
 	if *out == "" {
-		os.Stdout.Write(raw)
-		return
+		call.Out.Write(raw)
+		return nil
 	}
 	if err := os.WriteFile(*out, raw, 0o644); err != nil {
-		fatal("write dump output", err)
+		return terminal.Failure("write dump output", err)
 	}
-	fmt.Printf("wrote %s\n", *out)
+	fmt.Fprintf(call.Out, "wrote %s\n", *out)
+	return nil
 }
 
 // runConfigDescribe 打印指定 kind 的配置字段、默认值与 deps 扩展点。
-func runConfigDescribe(args []string) {
-	fs := flag.NewFlagSet("config describe", flag.ExitOnError)
+func runConfigDescribe(args []string, call launch.Invocation) error {
+	fs := flag.NewFlagSet("config describe", flag.ContinueOnError)
+	fs.SetOutput(call.Err)
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: agent config describe <kind>\n")
+		fmt.Fprintf(call.Err, "usage: agent config describe <kind>\n")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
-		os.Exit(2)
+		return parseFailure(err)
 	}
 	if fs.NArg() != 1 {
 		fs.Usage()
-		os.Exit(2)
+		return terminal.Silent(2)
 	}
 
 	kind := fs.Arg(0)
 	desc, ok := pluginkit.Describe(kind)
 	if !ok {
-		fmt.Fprintf(os.Stderr, "error: kind %q not registered\n\nregistered kinds:\n", kind)
+		fmt.Fprintf(call.Err, "error: kind %q not registered\n\nregistered kinds:\n", kind)
 		for _, k := range registeredKinds() {
-			fmt.Fprintf(os.Stderr, "  %s\n", k)
+			fmt.Fprintf(call.Err, "  %s\n", k)
 		}
-		os.Exit(1)
+		return terminal.Silent(1)
 	}
 
 	defaults := desc.ConfigDefaults()
-	fmt.Printf("kind: %s\n", desc.Kind)
-	fmt.Printf("returns: %s\n", desc.ReturnType)
+	fmt.Fprintf(call.Out, "kind: %s\n", desc.Kind)
+	fmt.Fprintf(call.Out, "returns: %s\n", desc.ReturnType)
 	if len(desc.Config) > 0 {
-		fmt.Println("config:")
+		fmt.Fprintln(call.Out, "config:")
 		for _, f := range desc.Config {
-			fmt.Printf("  %s\n", formatField(f, defaults[f.Name]))
+			fmt.Fprintf(call.Out, "  %s\n", formatField(f, defaults[f.Name]))
 		}
 	}
 	if len(desc.Extensions) > 0 {
-		fmt.Println("deps:")
+		fmt.Fprintln(call.Out, "deps:")
 		for _, f := range desc.Extensions {
-			fmt.Printf("  %s\n", formatField(f, nil))
+			fmt.Fprintf(call.Out, "  %s\n", formatField(f, nil))
 		}
 	}
+	return nil
 }
 
 func formatField(f pluginkit.FieldDescription, def any) string {
@@ -133,69 +149,73 @@ func registeredKinds() []string {
 }
 
 // runConfigScaffold 输出指定 kind 的可用配置骨架（含 SetDefaults 真实默认值）。
-func runConfigScaffold(args []string) {
-	fs := flag.NewFlagSet("config scaffold", flag.ExitOnError)
+func runConfigScaffold(args []string, call launch.Invocation) error {
+	fs := flag.NewFlagSet("config scaffold", flag.ContinueOnError)
+	fs.SetOutput(call.Err)
 	out := fs.String("o", "", "write YAML to file (default stdout)")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: agent config scaffold <kind> [-o file]\n")
+		fmt.Fprintf(call.Err, "usage: agent config scaffold <kind> [-o file]\n")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
-		os.Exit(2)
+		return parseFailure(err)
 	}
 	if fs.NArg() != 1 {
 		fs.Usage()
-		os.Exit(2)
+		return terminal.Silent(2)
 	}
 
 	kind := fs.Arg(0)
 	desc, ok := pluginkit.Describe(kind)
 	if !ok {
-		fmt.Fprintf(os.Stderr, "error: kind %q not registered\n", kind)
-		os.Exit(1)
+		fmt.Fprintf(call.Err, "error: kind %q not registered\n", kind)
+		return terminal.Silent(1)
 	}
 	raw, err := yaml.Marshal(map[string]any{kind + ".default": desc.Template()})
 	if err != nil {
-		fatal("scaffold config", err)
+		return terminal.Failure("scaffold config", err)
 	}
 	if *out == "" {
-		os.Stdout.Write(raw)
-		return
+		call.Out.Write(raw)
+		return nil
 	}
 	if err := os.WriteFile(*out, raw, 0o644); err != nil {
-		fatal("write scaffold output", err)
+		return terminal.Failure("write scaffold output", err)
 	}
-	fmt.Printf("wrote %s\n", *out)
+	fmt.Fprintf(call.Out, "wrote %s\n", *out)
+	return nil
 }
 
 // runConfigValidate 加载 L0+L1 后执行 resolve/typecheck/deps 规划与
 // decode → SetDefaults → Validate 管线，不构造插件实例；错误聚合输出。
-func runConfigValidate(args []string) {
-	fs := flag.NewFlagSet("config validate", flag.ExitOnError)
+func runConfigValidate(args []string, call launch.Invocation) error {
+	fs := flag.NewFlagSet("config validate", flag.ContinueOnError)
+	fs.SetOutput(call.Err)
 	basePath := fs.String("base", config.DefaultBasePath, "L0 base config YAML path")
 	overlayPath := fs.String("config", config.DefaultOverlayPath, "L1 override YAML path(s), comma-separated; later files win")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: agent config validate [-base path] [-config path]\n")
+		fmt.Fprintf(call.Err, "usage: agent config validate [-base path] [-config path]\n")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
-		os.Exit(2)
+		return parseFailure(err)
 	}
 
 	doc, err := config.LoadDocument(*basePath, config.SplitOverlayPaths(*overlayPath)...)
 	if err != nil {
-		fatal("load config", err)
+		return terminal.Failure("load config", err)
 	}
 	want := reflect.TypeOf((*agentkit.Runner)(nil)).Elem()
 	if err := build.ValidatePlan(doc.ToGraph(), doc.RootID, want); err != nil {
-		fmt.Fprintf(os.Stderr, "config invalid:\n%v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(call.Err, "config invalid:\n%v\n", err)
+		return terminal.Silent(1)
 	}
-	fmt.Println("config valid")
+	fmt.Fprintln(call.Out, "config valid")
+	return nil
 }
 
-func printConfigUsage() {
-	fmt.Fprintf(os.Stderr, `usage:
+func printConfigUsage(w io.Writer) {
+	fmt.Fprintf(w, `usage:
   agent config dump [-base path] [-config path] [-redact] [-no-redact] [-o file]
   agent config describe <kind>
   agent config scaffold <kind> [-o file]
@@ -216,4 +236,11 @@ Examples:
   agent config scaffold platform/feishu
   agent config validate -config config.yaml
 `)
+}
+
+func parseFailure(err error) error {
+	if errors.Is(err, flag.ErrHelp) {
+		return nil
+	}
+	return terminal.Silent(2)
 }

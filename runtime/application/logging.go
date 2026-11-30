@@ -1,14 +1,15 @@
-package main
+package application
 
 import (
+	"io"
 	"log/slog"
-	"os"
 	"strings"
 )
 
-func initLogging(level string) {
+// ConfigureLogging preserves the process-wide startup logging policy on borrowed stderr.
+func ConfigureLogging(level string, stderr io.Writer) {
 	lvl := parseLogLevel(level)
-	handler := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl})
+	handler := slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: lvl})
 	slog.SetDefault(slog.New(handler))
 }
 
@@ -23,11 +24,4 @@ func parseLogLevel(level string) slog.Level {
 	default:
 		return slog.LevelInfo
 	}
-}
-
-func envOr(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
-	}
-	return fallback
 }

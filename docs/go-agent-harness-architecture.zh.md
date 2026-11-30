@@ -397,7 +397,7 @@ workspace.default:
 
 ### 5.3 生命周期
 
-`pluginkit` 只负责构造实例，不负责启动、停止或热更新。AgentKit 对需要生命周期的组件定义可选接口，由 Runner root 统一管理。
+AgentKit 内部 Runner 图仍使用 PluginKit 的裸 `build.Build`，由 Runner root 管理其组件生命周期。外层应用启动已接入 PluginKit 的 `app.Main`/bootstrap 和真实 Runnable `main` 图，负责运行原配置管线、把同一 Result 传入 Runner.Run，并保持原独立 3 秒 Stop。外层受管作用域不会自动 Prepare/Close 内部图，也不会重复停止 Runner。AgentKit 对内部需要生命周期的组件定义可选接口，由 Runner root 统一管理。
 
 ```go
 type StartStop interface {
