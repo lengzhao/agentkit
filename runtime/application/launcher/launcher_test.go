@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -181,5 +182,42 @@ func TestMalformedMainIsNotAnOverrideConflict(t *testing.T) {
 		if err == nil || errors.Is(err, errIncompatibleOverrides) {
 			t.Fatalf("use=%v err=%v", use, err)
 		}
+	}
+}
+
+func TestLauncherRejectsCaseAliasesBeforeRuntimeOverrides(t *testing.T) {
+	if _, ok := pluginkit.Lookup(application.Kind); !ok {
+		pluginkit.Register(application.Kind, application.New)
+	}
+	for _, alias := range []string{"basepath", "BasePath", "overlaypaths", "loglevel", "overlaydisplay"} {
+		t.Run(alias, func(t *testing.T) {
+			var seen []int
+			stops := 0
+			base := manifestBase(t, 1, &seen, &stops)
+			source := &recordingSource{doc: configio.Document{Data: []byte(fmt.Sprintf("main:\n  use: %s\n  config: {%s: null}\n", application.Kind, alias))}}
+			l, _ := New(Config{}, Deps{Source: source})
+			err := l.Execute(context.Background(), launch.Invocation{Args: []string{"--app-config", "app.yaml", "-base", base, "-config", "", "-log-level", "error"}})
+			var status *terminal.Error
+			if !errors.As(err, &status) || status.Phase != "load app config" || !strings.Contains(err.Error(), alias) || len(seen) != 0 || stops != 0 {
+				t.Fatalf("alias %q reached runtime or lacked safe config error: err=%v runs=%d stops=%d", alias, err, len(seen), stops)
+			}
+		})
+	}
+}
+
+func TestMainConfigKeepsPresenceAndUnknownFields(t *testing.T) {
+	cfg := map[string]any{"basePath": nil, "overlayPaths": nil, "logLevel": nil, "unknownField": "retained for framework validation"}
+	graph := map[string]any{"main": map[string]any{"use": application.Kind, "config": cfg}}
+	if _, err := configureMain(graph, nil, "default", "default.yaml", "debug"); err != nil {
+		t.Fatal(err)
+	}
+	if cfg["basePath"] != nil || cfg["overlayPaths"] != nil || cfg["logLevel"] != nil || cfg["unknownField"] != "retained for framework validation" {
+		t.Fatal("presence/validation boundary changed", cfg)
+	}
+	if _, err := configureMain(graph, map[string]bool{"base": true, "config": true, "log-level": true}, "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if cfg["basePath"] != "" || cfg["logLevel"] != "" || cfg["overlayDisplay"] != "" {
+		t.Fatal("lost explicit empty override", cfg)
 	}
 }
