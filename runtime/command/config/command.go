@@ -208,7 +208,7 @@ func runConfigValidate(args []string, call launch.Invocation) error {
 	want := reflect.TypeOf((*agentkit.Runner)(nil)).Elem()
 	if err := build.ValidatePlan(doc.ToGraph(), doc.RootID, want); err != nil {
 		fmt.Fprintf(call.Err, "config invalid:\n%v\n", err)
-		return terminal.Silent(1)
+		return &terminal.Error{Code: 1, Phase: "validate config", Cause: err, Printed: true}
 	}
 	fmt.Fprintln(call.Out, "config valid")
 	return nil

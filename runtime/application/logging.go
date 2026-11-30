@@ -3,15 +3,18 @@ package application
 import (
 	"io"
 	"log/slog"
+	"os"
 	"strings"
 )
 
-// ConfigureLogging preserves the process-wide startup logging policy on borrowed stderr.
-func ConfigureLogging(level string, stderr io.Writer) {
-	lvl := parseLogLevel(level)
-	handler := slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: lvl})
-	slog.SetDefault(slog.New(handler))
+// NewLogger binds application diagnostics to this invocation only.
+func NewLogger(level string, stderr io.Writer) *slog.Logger {
+	return slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: parseLogLevel(level)}))
 }
+
+// ConfigureProcessLogging is reserved for the executable's process composition.
+// Borrowed invocation streams must never be installed in the global logger.
+func ConfigureProcessLogging(level string) { slog.SetDefault(NewLogger(level, os.Stderr)) }
 
 func parseLogLevel(level string) slog.Level {
 	switch strings.ToLower(strings.TrimSpace(level)) {

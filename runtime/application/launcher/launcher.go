@@ -20,6 +20,8 @@ const Kind = "agentkit/app/launcher"
 
 type Config struct {
 	ProgramName string `json:"programName"`
+	// ProcessLogging enables the executable-only logging policy on os.Stderr.
+	ProcessLogging bool `json:"processLogging,omitempty"`
 }
 type Deps struct {
 	Source launch.Source `json:"source"`
@@ -63,16 +65,24 @@ func (l *launcher) Execute(ctx context.Context, call launch.Invocation) error {
 		}
 		return terminal.Silent(2)
 	}
-	application.ConfigureLogging(*logLevel, call.Err)
+	seen := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { seen[f.Name] = true })
+	if seen["app-config"] && *appConfig == "" {
+		fmt.Fprintln(call.Err, "--app-config requires a non-empty path")
+		return terminal.Silent(2)
+	}
+	if l.cfg.ProcessLogging {
+		application.ConfigureProcessLogging(*logLevel)
+	}
 	if *managerMode {
-		if *appConfig != "" {
+		if seen["app-config"] {
 			fmt.Fprintln(call.Err, "--app-config cannot be combined with -manager")
 			return terminal.Silent(2)
 		}
 		return runManager(*addr, *base, *overlay)
 	}
 	graph := map[string]any{"main": map[string]any{"use": application.Kind}}
-	if *appConfig != "" {
+	if seen["app-config"] {
 		doc, err := l.source.Load(ctx, *appConfig)
 		if err != nil {
 			return terminal.Failure("load app config", err)
@@ -82,8 +92,6 @@ func (l *launcher) Execute(ctx context.Context, call launch.Invocation) error {
 			return terminal.Failure("load app config", err)
 		}
 	}
-	seen := map[string]bool{}
-	fs.Visit(func(f *flag.Flag) { seen[f.Name] = true })
 	kind, err := configureMain(graph, seen, *base, *overlay, *logLevel)
 	if err != nil {
 		if errors.Is(err, errIncompatibleOverrides) {
@@ -94,8 +102,8 @@ func (l *launcher) Execute(ctx context.Context, call launch.Invocation) error {
 	}
 	if kind == application.Kind {
 		cfg := graph["main"].(map[string]any)["config"].(map[string]any)
-		if level, ok := cfg["logLevel"].(string); ok {
-			application.ConfigureLogging(level, call.Err)
+		if level, ok := cfg["logLevel"].(string); ok && l.cfg.ProcessLogging {
+			application.ConfigureProcessLogging(level)
 		}
 	}
 	return terminal.UnwrapOperation(launch.RunMain(ctx, graph, "main", call), "main", kind)
@@ -108,7 +116,10 @@ func configureMain(graph map[string]any, seen map[string]bool, base, overlay, le
 	if !ok {
 		return "", errors.New("application graph requires a main object")
 	}
-	kind, _ := node["use"].(string)
+	kind, ok := node["use"].(string)
+	if !ok || kind == "" {
+		return "", errors.New("application main requires a non-empty use string")
+	}
 	if kind != application.Kind {
 		for _, name := range []string{"base", "config", "log-level"} {
 			if seen[name] {

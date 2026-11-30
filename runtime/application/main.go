@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"log/slog"
 	"os"
 	"os/signal"
 	"strings"
@@ -56,7 +55,7 @@ func (m *mainRoot) Run(parent context.Context) error {
 		return errors.New("agentkit main requires launch.RunMain invocation binding")
 	}
 	defer func() { m.call = launch.Invocation{}; m.bound = false }()
-	ConfigureLogging(m.cfg.LogLevel, m.call.Err)
+	logger := NewLogger(m.cfg.LogLevel, m.call.Err)
 	if parent == nil {
 		return errors.New("nil application context")
 	}
@@ -70,24 +69,24 @@ func (m *mainRoot) Run(parent context.Context) error {
 	if overlay == "" {
 		overlay = strings.Join(m.cfg.OverlayPaths, ",")
 	}
-	logConfigLoaded(m.cfg.BasePath, overlay, doc)
+	logConfigLoaded(logger, m.cfg.BasePath, overlay, doc)
 	runner, result, err := build.Build[agentkit.Runner](ctx, doc.ToGraph(), doc.RootID)
 	if err != nil {
 		return terminal.Failure("build runner", err)
 	}
-	logRunnerBuilt(result)
-	slog.Info("runner starting")
+	logRunnerBuilt(logger, result)
+	logger.Info("runner starting")
 	runErr := runner.Run(ctx, result)
 	runFailed := runErr != nil && ctx.Err() == nil
 	if ctx.Err() != nil {
-		slog.Info("agent shutting down", "signal", ctx.Err())
+		logger.Info("agent shutting down", "signal", ctx.Err())
 	}
 	stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := runner.Stop(stopCtx); err != nil {
-		slog.Warn("runner stop", "err", err)
+		logger.Warn("runner stop", "err", err)
 	}
-	slog.Info("agent stopped")
+	logger.Info("agent stopped")
 	if runFailed {
 		return terminal.Failure("run agent", runErr)
 	}

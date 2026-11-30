@@ -162,3 +162,24 @@ func TestLauncherCustomMainRejectsOnlyExplicitBuiltinOverrides(t *testing.T) {
 		t.Fatal("custom main did not execute exactly once", calls)
 	}
 }
+
+func TestLauncherRejectsEmptyAppConfigBeforeLoading(t *testing.T) {
+	for _, args := range [][]string{{"--app-config="}, {"-manager", "--app-config="}} {
+		source := &recordingSource{}
+		l, _ := New(Config{}, Deps{Source: source})
+		err := l.Execute(context.Background(), launch.Invocation{Args: args})
+		var status *terminal.Error
+		if !errors.As(err, &status) || status.Code != 2 || source.calls != 0 {
+			t.Fatalf("args=%v err=%v loads=%d", args, err, source.calls)
+		}
+	}
+}
+
+func TestMalformedMainIsNotAnOverrideConflict(t *testing.T) {
+	for _, use := range []any{nil, "", 42} {
+		_, err := configureMain(map[string]any{"main": map[string]any{"use": use}}, map[string]bool{"base": true}, "override", "", "debug")
+		if err == nil || errors.Is(err, errIncompatibleOverrides) {
+			t.Fatalf("use=%v err=%v", use, err)
+		}
+	}
+}

@@ -113,3 +113,29 @@ func TestApplicationMainUsesBorrowedDiagnosticStream(t *testing.T) {
 		t.Fatalf("main ignored borrowed diagnostic stream: %q", stderr.String())
 	}
 }
+
+func TestInvocationLoggingDoesNotReplaceHostLogger(t *testing.T) {
+	var host, first, second bytes.Buffer
+	old := slog.Default()
+	defer slog.SetDefault(old)
+	slog.SetDefault(slog.New(slog.NewTextHandler(&host, nil)))
+	run := func(w *bytes.Buffer, marker string) {
+		probe := &appRunnerProbe{run: func(context.Context, *build.Result) error { slog.Info(marker); return nil }, stop: func(context.Context) error { return nil }}
+		root, _ := New(Config{BasePath: applicationTestBase(t, probe)})
+		root.(launch.InvocationReceiver).SetInvocation(launch.Invocation{Err: w})
+		if err := root.Run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(&first, "host-first")
+	run(&second, "host-second")
+	slog.Info("host-after")
+	for _, marker := range []string{"host-first", "host-second", "host-after"} {
+		if !strings.Contains(host.String(), marker) || strings.Contains(first.String(), marker) || strings.Contains(second.String(), marker) {
+			t.Fatalf("host log escaped invocation: %s", marker)
+		}
+	}
+	if !strings.Contains(first.String(), "agent stopped") || !strings.Contains(second.String(), "agent stopped") {
+		t.Fatal("missing local lifecycle logs")
+	}
+}

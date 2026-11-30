@@ -41,7 +41,10 @@ func UnwrapOperation(err error, id, kind string) error {
 	if !ok || detail == nil || detail.Stage != build.StageUse || detail.ID != id || detail.Use != kind {
 		return err
 	}
-	return detail.Err
+	if result, ok := detail.Err.(*Error); ok {
+		return result
+	}
+	return err
 }
 func Report(err error, stderr io.Writer) int {
 	if err == nil {

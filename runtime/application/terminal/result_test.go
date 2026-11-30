@@ -27,3 +27,16 @@ func TestOwnOperationProjectionPreservesBusinessBoundary(t *testing.T) {
 		t.Fatal("changed frozen failure")
 	}
 }
+
+func TestOrdinaryMainErrorKeepsOperationDiagnostics(t *testing.T) {
+	const kind = "test/terminal-ordinary"
+	if _, ok := pluginkit.Lookup(kind); !ok {
+		pluginkit.Register(kind, func() (int, error) { return 1, nil })
+	}
+	for _, cause := range []error{errors.New("business failure"), context.Canceled} {
+		err := build.WithRoot[int](context.Background(), map[string]any{"main": map[string]any{"use": kind}}, "main", func(context.Context, int) error { return cause })
+		if got := UnwrapOperation(err, "main", kind); got != err || !errors.Is(got, cause) {
+			t.Fatalf("lost operation: %v", got)
+		}
+	}
+}

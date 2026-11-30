@@ -16,7 +16,7 @@ import (
 func Profile() app.HostProfile {
 	return app.HostProfile{
 		Bootstrap: map[string]any{
-			"bootstrap": map[string]any{"use": launcher.Kind, "config": map[string]any{"programName": os.Args[0]}, "deps": map[string]any{"source": "files"}},
+			"bootstrap": map[string]any{"use": launcher.Kind, "config": map[string]any{"programName": os.Args[0], "processLogging": true}, "deps": map[string]any{"source": "files"}},
 			"files":     map[string]any{"use": file.Kind},
 		},
 		Finish: func(err error, stderr io.Writer) int {

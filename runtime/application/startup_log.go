@@ -8,12 +8,12 @@ import (
 	"github.com/lengzhao/pluginkit/manager"
 )
 
-func logConfigLoaded(basePath, overlayPath string, doc manager.Document) {
+func logConfigLoaded(logger *slog.Logger, basePath, overlayPath string, doc manager.Document) {
 	overlay := overlayPath
 	if overlay == "" {
 		overlay = "(none)"
 	}
-	slog.Info("config loaded",
+	logger.Info("config loaded",
 		"base", basePath,
 		"overlay", overlay,
 		"root", doc.RootID,
@@ -21,23 +21,23 @@ func logConfigLoaded(basePath, overlayPath string, doc manager.Document) {
 		"shared_instances", len(doc.Shared),
 	)
 	for id, node := range doc.Shared {
-		slog.Debug("config instance", "id", id, "use", node.Use)
+		logger.Debug("config instance", "id", id, "use", node.Use)
 	}
 }
 
-func logRunnerBuilt(result *build.Result) {
+func logRunnerBuilt(logger *slog.Logger, result *build.Result) {
 	if result == nil {
 		return
 	}
 	summary := summarizeInstances(result.Instances)
-	slog.Info("runner built",
+	logger.Info("runner built",
 		"instances", len(result.Instances),
 		"platforms", summary.platforms,
 		"agents", summary.agents,
 		"schedules", summary.schedules,
 	)
 	for _, inst := range result.Instances {
-		slog.Debug("plugin instance", "id", inst.ID, "use", inst.Use)
+		logger.Debug("plugin instance", "id", inst.ID, "use", inst.Use)
 	}
 }
 
