@@ -211,8 +211,13 @@ func TestMainConfigKeepsPresenceAndUnknownFields(t *testing.T) {
 	if _, err := configureMain(graph, nil, "default", "default.yaml", "debug"); err != nil {
 		t.Fatal(err)
 	}
-	if cfg["basePath"] != nil || cfg["overlayPaths"] != nil || cfg["logLevel"] != nil || cfg["unknownField"] != "retained for framework validation" {
-		t.Fatal("presence/validation boundary changed", cfg)
+	for _, key := range []string{"basePath", "overlayPaths", "logLevel"} {
+		if value, exists := cfg[key]; !exists || value != nil {
+			t.Fatalf("explicit null field %q was removed or changed: %v", key, cfg)
+		}
+	}
+	if cfg["unknownField"] != "retained for framework validation" {
+		t.Fatal("framework validation boundary changed", cfg)
 	}
 	if _, err := configureMain(graph, map[string]bool{"base": true, "config": true, "log-level": true}, "", "", ""); err != nil {
 		t.Fatal(err)
