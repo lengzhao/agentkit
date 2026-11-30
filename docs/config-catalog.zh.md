@@ -113,6 +113,7 @@
 | config 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `programName` | `string` | — |  |
+| `processLogging` | `bool` | — | ProcessLogging enables the executable-only logging policy on os.Stderr. |
 
 | deps 字段 | 类型 | 说明 |
 |---|---|---|

@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"github.com/lengzhao/pluginkit/build"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -45,5 +48,22 @@ func TestConfigCommandsReturnLegacyResultsAndBorrowStreams(t *testing.T) {
 				t.Fatal("help/error wrote stdout", &out)
 			}
 		})
+	}
+}
+
+func TestValidationFailureRetainsCauseAndPrintsOnce(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "base.yaml")
+	if err := os.WriteFile(base, []byte("runner.default: {use: runner/missing-validation-fixture}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	err := configcommand.Execute(context.Background(), launch.Invocation{Args: []string{"validate", "-base", base, "-config", ""}, Err: &stderr})
+	var detail *build.Error
+	if !errors.As(err, &detail) {
+		t.Fatalf("validation cause lost: %v", err)
+	}
+	before := stderr.String()
+	if code := terminal.Report(err, &stderr); code != 1 || stderr.String() != before || !strings.Contains(before, "config invalid:") {
+		t.Fatalf("duplicate diagnostic or wrong result: %d %q", code, &stderr)
 	}
 }
