@@ -139,3 +139,24 @@ func TestInvocationLoggingDoesNotReplaceHostLogger(t *testing.T) {
 		t.Fatal("missing local lifecycle logs")
 	}
 }
+
+type borrowedOutput struct {
+	bytes.Buffer
+	closes int
+}
+
+func (w *borrowedOutput) Close() error { w.closes++; return nil }
+func TestMainDropsBindingAfterFailureWithoutClosingBorrowedOutput(t *testing.T) {
+	root, _ := New(Config{BasePath: filepath.Join(t.TempDir(), "missing.yaml")})
+	var out, stderr borrowedOutput
+	root.(launch.InvocationReceiver).SetInvocation(launch.Invocation{Out: &out, Err: &stderr})
+	if err := root.Run(context.Background()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if err := root.Run(context.Background()); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatal("binding survived failed Run", err)
+	}
+	if out.closes != 0 || stderr.closes != 0 {
+		t.Fatal("closed borrowed output")
+	}
+}
