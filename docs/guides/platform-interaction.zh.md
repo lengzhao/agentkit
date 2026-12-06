@@ -356,7 +356,7 @@ slash 命令按领域由各自插件贡献（`/model` 由 `loop/default`，`/fal
 
 **Agent 自主切换**：挂载 `tool/set-model` 后，Agent 可调用 `set_model` 写入同一会话 `runtime.json` 覆盖（下一 turn 生效，`allowModels` 白名单约束可选范围）；与 `agent/chain` 组合可实现「路由节点识别意图并切模型 → 主节点执行」的编排，见 [agent-chain.zh.md](agent-chain.zh.md)。
 
-`platform/lark`（及 `platform/feishu`、`platform/slack`）的 `config.runnerSessionScope`（未设时回退 `sessionScope`）必须与 `runner.config.sessionScope` 一致，否则 slash（`/new`、`/model`）写入的 active entry / 会话模型绑定与 Runner 读取不一致。`sessionScope` 仍用于平台本地其它路由；不一致时 turn 可能锁在一种 session id 上，而 `/stop` 在另一种 id 上查 `IsSessionBusy`，会误判为无进行中的 turn。`/stop` 会按 delivery、scope 与 `/new` 子 session 等多种候选 id 匹配 busy session。群聊里若命令被解析成 `/stop@_user_x`，也会按 `stop` 处理。
+`platform/lark`（及 `platform/feishu`、`platform/slack`）的 `config.runnerSessionScope`（未设时回退 `sessionScope`）必须与 `runner.config.sessionScope` 一致，否则 slash（`/new`、`/model`）写入的 active entry / 会话模型绑定与 Runner 读取不一致。`sessionScope` 仍用于平台本地其它路由；不一致时 turn 可能锁在一种 session id 上，而 `/stop` 在另一种 id 上查 `IsSessionBusy`，会误判为无进行中的 turn。`/stop` 会按 delivery、scope 与 `/new` 子 session 等多种候选 id 匹配 busy session。群聊里若命令被解析成 `/stop@_user_x`，也会按 `stop` 处理。 配置加载器会在 overlay 合并、插值及禁用/不可达节点裁剪后检查 Lark/Feishu/Slack 与其 Runner 的有效 scope（含 multiplex 内联或引用的平台）；不一致时解析失败并给出平台路径。此检查沿用现有字段与默认值，不自动改写 scope。
 
 `/agent -c` 不受此约束：channel 绑定固定按**频道粒度**读写（`ChannelEntryKey`），与 `sessionScope` 无关，因此设 `sessionScope: thread`（群话题级会话）时，在一个话题里 `/agent -c use` 也会对同群其它话题生效。
 

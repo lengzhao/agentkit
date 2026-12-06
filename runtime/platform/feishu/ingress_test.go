@@ -13,6 +13,7 @@ import (
 	"github.com/lengzhao/agentkit/runtime/session/sessevents"
 	"github.com/lengzhao/agentkit/runtime/session/sessstore"
 	rtworkspace "github.com/lengzhao/agentkit/runtime/workspace"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -69,7 +70,7 @@ func TestIngressContextUsesActiveLogicalSession(t *testing.T) {
 }
 func TestDeferredAttachmentWaitsAndKeepsUserIsolation(t *testing.T) {
 	p := &Platform{platformTag: "lark", inbox: common.NewInbox(2)}
-	defer p.flushDeferredAttachments()
+	defer p.flushAttachments()
 	rc := replyContext{chatID: "C1", chatType: "p2p", messageID: "file1", sessionKey: "lark:C1:t:file1:U1"}
 	if err := p.deferAttachment(context.Background(), rc, "U1", "owner1", []byte("hello"), "text/plain", "a.txt"); err != nil {
 		t.Fatal(err)
@@ -87,16 +88,14 @@ func TestDeferredAttachmentWaitsAndKeepsUserIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.commitDeferred(msg, "owner1")
-	if len(msg.files) != 1 || string(msg.files[0].Data) != "hello" {
-		t.Fatal(msg.files)
-	}
+	assertBufferedUpload(t, msg, "hello")
 	if _, ok, _ := p.deferredRoute(follow, "U1", true); ok {
 		t.Fatal("consumed file survived")
 	}
 }
 func TestDeferredAttachmentDoesNotCrossNewSession(t *testing.T) {
 	p := &Platform{platformTag: "lark"}
-	defer p.flushDeferredAttachments()
+	defer p.flushAttachments()
 	rc := replyContext{chatID: "C1", sessionKey: "lark:C1:U1"}
 	if err := p.deferAttachment(context.Background(), rc, "U1", "old", []byte("hello"), "text/plain", "a.txt"); err != nil {
 		t.Fatal(err)
@@ -139,7 +138,7 @@ func TestIngressInteractionCanDisableHandlersAndAgent(t *testing.T) {
 	p.inboundPolicy = testIngressPolicy(func(_ context.Context, in ingress.Input) (ingress.Decision, error) {
 		return ingress.Decision{Agent: ingress.Skip, Handlers: ingress.Disable}, nil
 	})
-	if err := p.processCardInteraction(interaction.Event{Platform: "feishu", ChatID: "oc_c", UserID: "ou_u", Action: "custom"}); err != nil {
+	if err := p.processCardInteraction(context.Background(), interaction.Event{Platform: "feishu", ChatID: "oc_c", UserID: "ou_u", Action: "custom"}); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -181,7 +180,7 @@ func TestIngressMessageCanOverrideMentionRequirement(t *testing.T) {
 }
 func TestDeferredAttachmentAmbiguityAndExpiry(t *testing.T) {
 	p := &Platform{platformTag: "lark", pendingTTL: 20 * time.Millisecond}
-	defer p.flushDeferredAttachments()
+	defer p.flushAttachments()
 	for _, id := range []string{"one", "two"} {
 		rc := replyContext{chatID: "c", chatType: "p2p", sessionKey: id}
 		if err := p.deferAttachment(context.Background(), rc, "u", "owner", []byte("x"), "text/plain", "x"); err != nil {
@@ -229,7 +228,7 @@ func TestIngressPolicyDeadlineFailsClosed(t *testing.T) {
 
 func TestDeferredUnknownOwnerNeverAutoConsumes(t *testing.T) {
 	p := &Platform{}
-	defer p.flushDeferredAttachments()
+	defer p.flushAttachments()
 	rc := replyContext{sessionKey: "route"}
 	if err := p.deferAttachment(context.Background(), rc, "u", "", []byte("x"), "text/plain", "a"); err != nil {
 		t.Fatal(err)
@@ -240,7 +239,7 @@ func TestDeferredUnknownOwnerNeverAutoConsumes(t *testing.T) {
 }
 func TestDeferredFilesRemainUntilQueueAcceptance(t *testing.T) {
 	p := &Platform{}
-	defer p.flushDeferredAttachments()
+	defer p.flushAttachments()
 	rc := replyContext{sessionKey: "route"}
 	if err := p.deferAttachment(context.Background(), rc, "u", "owner", []byte("x"), "text/plain", "a"); err != nil {
 		t.Fatal(err)
@@ -249,6 +248,7 @@ func TestDeferredFilesRemainUntilQueueAcceptance(t *testing.T) {
 	if err := p.consumeDeferred(&msg, "owner"); err != nil {
 		t.Fatal(err)
 	}
+	defer common.ReleaseInboundUploads(agentkit.MessageEvent{Uploads: msg.uploads})
 	if _, found, _ := p.deferredRoute(rc, "u", false); !found {
 		t.Fatal("files removed before queue acceptance")
 	}
@@ -265,7 +265,7 @@ func TestIngressDMFilesWaitMergeAndResumeOriginalTopic(t *testing.T) {
 		_, _ = w.Write([]byte(`{"code":0,"data":{"message_id":"receipt"}}`))
 	}))
 	defer srv.Close()
-	defer p.flushDeferredAttachments()
+	defer p.flushAttachments()
 	p.cfg.DMThreadMode = true
 	p.inbox = common.NewInbox(2)
 	p.workspace = rtworkspace.Static(t.TempDir())
@@ -324,7 +324,7 @@ func TestNewSessionRetiresOldDeferredFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := &Platform{platformTag: "lark", sessionStore: store, workspace: ws}
-	defer p.flushDeferredAttachments()
+	defer p.flushAttachments()
 	rc := replyContext{chatID: "c", chatType: "p2p", sessionKey: "lark:c:u"}
 	owner, _ := p.ingressContext(context.Background(), rc, "u")
 	if err := p.deferAttachment(context.Background(), rc, "u", owner, []byte("old"), "text/plain", "old"); err != nil {
@@ -345,9 +345,7 @@ func TestNewSessionRetiresOldDeferredFiles(t *testing.T) {
 	if err := p.consumeDeferred(&msg, next); err != nil {
 		t.Fatal(err)
 	}
-	if len(msg.files) != 1 || string(msg.files[0].Data) != "new" {
-		t.Fatal(msg.files)
-	}
+	assertBufferedUpload(t, msg, "new")
 }
 
 func TestIngressHistoryIgnoresAttachmentPlaceholder(t *testing.T) {
@@ -379,5 +377,22 @@ func TestIngressHistoryIgnoresAttachmentPlaceholder(t *testing.T) {
 	appendUser("summarize my report")
 	if _, state := p.ingressContext(context.Background(), rc, "u"); state != ingress.Existing {
 		t.Fatal(state)
+	}
+}
+
+func assertBufferedUpload(t *testing.T, msg inboundMessage, want string) {
+	t.Helper()
+	defer common.ReleaseInboundUploads(agentkit.MessageEvent{Uploads: msg.uploads})
+	if len(msg.uploads) != 1 {
+		t.Fatalf("uploads=%+v", msg.uploads)
+	}
+	reader, err := msg.uploads[0].Source.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	data, err := io.ReadAll(reader)
+	if err != nil || string(data) != want {
+		t.Fatalf("data=%q err=%v", data, err)
 	}
 }

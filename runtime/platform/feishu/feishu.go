@@ -45,8 +45,6 @@ type Platform struct {
 	ingressAccepted map[agentkit.SessionID]time.Time
 	ingressOnce     sync.Once
 	ingressWork     *common.KeyedExecutor
-	deferredMu      sync.Mutex
-	deferred        map[deferredKey]*deferredAttachments
 	common.InstanceIdentity
 	cardSubmissions           common.CardSubmissions
 	interactionHandlers       []interaction.Handler
@@ -98,6 +96,9 @@ type Platform struct {
 	replayClient               *lark.Client
 	replayClientMu             sync.Mutex
 	wsClient                   *larkws.Client
+	runCtx                     context.Context
+	runDone                    chan struct{}
+	runErr                     error
 	cancel                     context.CancelFunc
 	dedup                      *common.MessageDedup
 	botOpenID                  string
@@ -118,9 +119,9 @@ type Platform struct {
 	// pendingAttachments buffers file/image/audio messages received without
 	// accompanying text, so a follow-up text message can carry them in the
 	// same user turn. See pending_attachments.go.
-	pendingMu  sync.Mutex
-	pending    map[string]*pendingAttachEntry
-	pendingTTL time.Duration
+	attachmentMu sync.Mutex
+	attachments  map[attachmentKey]*attachmentEntry
+	pendingTTL   time.Duration
 	// activeThreadSessions tracks thread sessionKeys that have been engaged
 	// by an @bot mention, allowing subsequent attachment-only messages in the
 	// same thread to pass the group @ filter.
@@ -140,7 +141,7 @@ func (p *Platform) shouldUseWebhookMode() bool {
 
 // startWebSocketMode starts the WebSocket long connection mode.
 // startWebhookMode starts the HTTP webhook server mode (for Lark international version)
-func (p *Platform) startWebhookMode() error {
+func (p *Platform) startWebhookMode() <-chan error {
 	mux := http.NewServeMux()
 	mux.HandleFunc(p.callbackPath, p.webhookHandler)
 
@@ -149,17 +150,12 @@ func (p *Platform) startWebhookMode() error {
 		Handler: mux,
 	}
 
-	_, cancel := context.WithCancel(context.Background())
-	p.cancel = cancel
-
+	done := make(chan error, 1)
 	go func() {
 		slog.Info(p.tag()+": webhook server listening", "port", p.port, "path", p.callbackPath)
-		if err := p.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			slog.Error(p.tag()+": webhook server error", "error", err)
-		}
+		done <- p.server.ListenAndServe()
 	}()
-
-	return nil
+	return done
 }
 
 // webhookHandler handles HTTP webhook requests from Lark international version
@@ -464,14 +460,12 @@ func (p *Platform) dispatchMessageContent(ctx context.Context, msgType, content 
 			)
 			return
 		}
-		pending := p.drainPendingAttachments(sessionKey)
 		p.dispatchCoreMessage(ctx, &inboundMessage{
 			sessionID:    agentkit.SessionID(sessionKey),
 			messageID:    messageID,
 			userID:       userID,
 			content:      text,
 			extraContent: quotedPrefix,
-			presaved:     pending,
 			mentions:     mentions,
 			rctx:         rctx,
 		})
@@ -520,7 +514,6 @@ func (p *Platform) dispatchMessageContent(ctx context.Context, msgType, content 
 		if text == "" && len(images) == 0 {
 			return
 		}
-		pending := p.drainPendingAttachments(sessionKey)
 		p.dispatchCoreMessage(ctx, &inboundMessage{
 			sessionID:    agentkit.SessionID(sessionKey),
 			messageID:    messageID,
@@ -528,7 +521,6 @@ func (p *Platform) dispatchMessageContent(ctx context.Context, msgType, content 
 			content:      text,
 			extraContent: quotedPrefix,
 			images:       images,
-			presaved:     pending,
 			mentions:     mentions,
 			rctx:         rctx,
 		})
@@ -567,14 +559,12 @@ func (p *Platform) dispatchMessageContent(ctx context.Context, msgType, content 
 			slog.Debug(p.tag()+": interactive card produced no content", "message_id", messageID)
 			return
 		}
-		pending := p.drainPendingAttachments(sessionKey)
 		p.dispatchCoreMessage(ctx, &inboundMessage{
 			sessionID:    agentkit.SessionID(sessionKey),
 			messageID:    messageID,
 			userID:       userID,
 			content:      "[Card]\n" + text,
 			extraContent: quotedPrefix,
-			presaved:     pending,
 			mentions:     mentions,
 			rctx:         rctx,
 		})
@@ -585,7 +575,6 @@ func (p *Platform) dispatchMessageContent(ctx context.Context, msgType, content 
 			slog.Warn(p.tag()+": merge_forward produced no content", "message_id", messageID)
 			return
 		}
-		pending := p.drainPendingAttachments(sessionKey)
 		coreMsg := &inboundMessage{
 			sessionID: agentkit.SessionID(sessionKey),
 			messageID: messageID,
@@ -593,7 +582,6 @@ func (p *Platform) dispatchMessageContent(ctx context.Context, msgType, content 
 			content:   text,
 			images:    images,
 			files:     files,
-			presaved:  pending,
 			mentions:  mentions,
 			rctx:      rctx,
 		}

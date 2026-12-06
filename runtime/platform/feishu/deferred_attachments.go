@@ -3,60 +3,37 @@ package feishu
 import (
 	"context"
 	"fmt"
-	"io"
-	"strings"
-	"time"
 
 	"github.com/lengzhao/agentkit"
 	"github.com/lengzhao/agentkit/runtime/platform/common"
 )
 
-type deferredKey struct{ Session, User string }
-type deferredAttachments struct {
-	route      replyContext
-	owner      agentkit.SessionID
-	uploads    []agentkit.InboundUpload
-	timer      *time.Timer
-	generation uint64
-}
-
 func (p *Platform) deferAttachment(ctx context.Context, rc replyContext, user string, owner agentkit.SessionID, data []byte, mime, name string) error {
+	if len(data) == 0 {
+		return fmt.Errorf("cannot buffer an empty attachment")
+	}
 	staged, err := common.StageInboundUploads(agentkit.MessageEvent{Uploads: []agentkit.InboundUpload{{Data: data, MIME: mime, OrigName: name, ContentIndex: -1}}})
 	if err != nil {
 		return err
 	}
-	key := deferredKey{rc.sessionKey, user}
-	p.deferredMu.Lock()
-	if p.deferred == nil {
-		p.deferred = make(map[deferredKey]*deferredAttachments)
-	}
-	entry := p.deferred[key]
+	key := attachmentKey{rc.sessionKey, user}
+	p.attachmentMu.Lock()
+	entry := p.attachments[key]
 	if entry != nil && entry.owner != owner {
-		p.deferredMu.Unlock()
+		p.attachmentMu.Unlock()
 		common.ReleaseInboundUploads(staged)
 		return fmt.Errorf("pending files belong to another logical session")
 	}
 	first := entry == nil
 	if first {
-		entry = &deferredAttachments{route: rc, owner: owner}
-		p.deferred[key] = entry
+		entry = p.attachmentEntryLocked(key, rc, owner)
 	}
-	entry.uploads = append(entry.uploads, staged.Uploads...)
-	entry.generation++
-	generation := entry.generation
-	if entry.timer != nil {
-		entry.timer.Stop()
+	for _, u := range staged.Uploads {
+		u.Source = newRetainedUpload(u.Source)
+		entry.uploads = append(entry.uploads, u)
 	}
-	entry.timer = time.AfterFunc(p.pendingAttachTTL(), func() {
-		p.deferredMu.Lock()
-		defer p.deferredMu.Unlock()
-		if p.deferred[key] != entry || entry.generation != generation {
-			return
-		}
-		delete(p.deferred, key)
-		common.ReleaseInboundUploads(agentkit.MessageEvent{Uploads: entry.uploads})
-	})
-	p.deferredMu.Unlock()
+	p.resetAttachmentTimerLocked(key, entry)
+	p.attachmentMu.Unlock()
 	if first && p.client != nil {
 		notice := "文件已收到，请继续说明需要我做什么。"
 		if p.cfg.DMThreadMode && rc.chatType == "p2p" {
@@ -72,16 +49,16 @@ func (p *Platform) deferAttachment(ctx context.Context, rc replyContext, user st
 // deferredRoute never changes ownership. A unique top-level DM continuation is
 // routed back to the original topic, rather than moving files into a new topic.
 func (p *Platform) deferredRoute(rc replyContext, user string, topLevel bool) (replyContext, bool, bool) {
-	p.deferredMu.Lock()
-	defer p.deferredMu.Unlock()
-	if entry := p.deferred[deferredKey{rc.sessionKey, user}]; entry != nil {
+	p.attachmentMu.Lock()
+	defer p.attachmentMu.Unlock()
+	if entry := p.attachments[attachmentKey{rc.sessionKey, user}]; entry != nil {
 		return rc, true, false
 	}
 	if !topLevel || rc.chatType != "p2p" {
 		return rc, false, false
 	}
-	var candidate *deferredAttachments
-	for key, entry := range p.deferred {
+	var candidate *attachmentEntry
+	for key, entry := range p.attachments {
 		if key.User != user || entry.route.chatID != rc.chatID || entry.route.chatType != "p2p" {
 			continue
 		}
@@ -98,62 +75,41 @@ func (p *Platform) deferredRoute(rc replyContext, user string, topLevel bool) (r
 }
 
 func (p *Platform) consumeDeferred(msg *inboundMessage, owner agentkit.SessionID) error {
-	key := deferredKey{msg.rctx.sessionKey, msg.userID}
-	p.deferredMu.Lock()
-	defer p.deferredMu.Unlock()
-	entry := p.deferred[key]
+	key := attachmentKey{msg.rctx.sessionKey, msg.userID}
+	p.attachmentMu.Lock()
+	defer p.attachmentMu.Unlock()
+	entry := p.attachments[key]
 	if entry == nil {
 		return nil
 	}
 	if owner == "" || entry.owner == "" || entry.owner != owner {
 		return fmt.Errorf("pending files belong to a previous session; resend them in the intended session")
 	}
-	var images []common.ImageAttachment
-	var files []common.FileAttachment
+	msg.deferredEntry = entry
+	msg.deferredCount = len(entry.uploads)
+	msg.deferredOffset = entry.uploadOffset
 	for _, u := range entry.uploads {
-		reader, err := u.Source.Open()
-		if err != nil {
-			return err
-		}
-		data, err := io.ReadAll(reader)
-		closeErr := reader.Close()
-		if err != nil {
-			return err
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-		if strings.HasPrefix(u.MIME, "image/") {
-			images = append(images, common.ImageAttachment{Data: data, MimeType: u.MIME, FileName: u.OrigName})
-		} else {
-			files = append(files, common.FileAttachment{Data: data, MimeType: u.MIME, FileName: u.OrigName})
-		}
+		u.Source = u.Source.(*retainedUpload).retain()
+		msg.uploads = append(msg.uploads, u)
 	}
-	msg.images = append(msg.images, images...)
-	msg.files = append(msg.files, files...)
+
 	return nil
 }
 
 // commitDeferred releases pending input only after the runner queue accepted it.
 func (p *Platform) commitDeferred(msg inboundMessage, owner agentkit.SessionID) {
-	p.deferredMu.Lock()
-	defer p.deferredMu.Unlock()
-	key := deferredKey{msg.rctx.sessionKey, msg.userID}
-	entry := p.deferred[key]
-	if entry == nil || entry.owner != owner {
+	p.attachmentMu.Lock()
+	defer p.attachmentMu.Unlock()
+	key := attachmentKey{msg.rctx.sessionKey, msg.userID}
+	entry := p.attachments[key]
+	if entry == nil || entry != msg.deferredEntry || entry.owner != owner || entry.uploadOffset != msg.deferredOffset {
 		return
 	}
-	delete(p.deferred, key)
-	entry.timer.Stop()
-	common.ReleaseInboundUploads(agentkit.MessageEvent{Uploads: entry.uploads})
-}
-func (p *Platform) flushDeferredAttachments() {
-	p.deferredMu.Lock()
-	defer p.deferredMu.Unlock()
-	for key, entry := range p.deferred {
-		entry.timer.Stop()
-		common.ReleaseInboundUploads(agentkit.MessageEvent{Uploads: entry.uploads})
-		delete(p.deferred, key)
+	common.ReleaseInboundUploads(agentkit.MessageEvent{Uploads: entry.uploads[:msg.deferredCount]})
+	entry.uploads = entry.uploads[msg.deferredCount:]
+	entry.uploadOffset += uint64(msg.deferredCount)
+	if len(entry.uploads) == 0 && len(entry.attachments) == 0 {
+		p.removeAttachmentLocked(key, entry)
 	}
 }
 
@@ -163,25 +119,23 @@ func (p *Platform) pruneDeferredAttachments(ctx context.Context, rc replyContext
 	if p.sessionStore == nil {
 		return
 	}
-	p.deferredMu.Lock()
-	candidates := make(map[deferredKey]*deferredAttachments)
-	for key, entry := range p.deferred {
+	p.attachmentMu.Lock()
+	candidates := make(map[attachmentKey]*attachmentEntry)
+	for key, entry := range p.attachments {
 		if key.User == user && entry.route.chatID == rc.chatID {
 			candidates[key] = entry
 		}
 	}
-	p.deferredMu.Unlock()
+	p.attachmentMu.Unlock()
 	for key, entry := range candidates {
 		env, _, err := p.ingressEnvelope(ctx, entry.route, user)
 		if err != nil || env.Conversation == "" || entry.owner == "" || env.Conversation == string(entry.owner) {
 			continue
 		}
-		p.deferredMu.Lock()
-		if p.deferred[key] == entry {
-			delete(p.deferred, key)
-			entry.timer.Stop()
-			common.ReleaseInboundUploads(agentkit.MessageEvent{Uploads: entry.uploads})
+		p.attachmentMu.Lock()
+		if p.attachments[key] == entry {
+			p.removeAttachmentLocked(key, entry)
 		}
-		p.deferredMu.Unlock()
+		p.attachmentMu.Unlock()
 	}
 }

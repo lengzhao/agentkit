@@ -11,8 +11,8 @@ import (
 )
 
 // fetchBotOpenID retrieves the bot's open_id via the Feishu bot info API.
-func (p *Platform) fetchBotOpenID() (string, error) {
-	resp, err := p.client.Get(context.Background(),
+func (p *Platform) fetchBotOpenID(ctx context.Context) (string, error) {
+	resp, err := p.client.Get(ctx,
 		"/open-apis/bot/v3/info", nil, larkcore.AccessTokenTypeTenant)
 	if err != nil {
 		return "", fmt.Errorf("api call: %w", err)

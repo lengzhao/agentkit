@@ -66,7 +66,7 @@ func TestFlushPendingAttachments(t *testing.T) {
 	p.bufferAttachment("k1", common.PresavedAttachment{Path: "upload/a"})
 	p.bufferAttachment("k2", common.PresavedAttachment{Path: "upload/b"})
 
-	p.flushPendingAttachments()
+	p.flushAttachments()
 
 	if got := p.drainPendingAttachments("k1"); got != nil {
 		t.Fatalf("drain k1 after flush = %v, want nil", got)
@@ -200,7 +200,7 @@ func TestBufferedAttachmentsKeepAdapterWorkspace(t *testing.T) {
 		p.saveAndBuffer("lark:C1", []byte(instance), "text/plain", "same.txt")
 		opts := common.InboundOptsFor(ws)
 		opts.PresavedAttachments = p.drainPendingAttachments("lark:C1")
-		p.flushPendingAttachments()
+		p.flushAttachments()
 		event := common.InboundFromContent("assistant", p.inboundRoute(inboundMessage{sessionID: "lark:C1"}), "U1", "file", "", nil, nil, nil, nil, opts)
 		env := rctx.ResolveEnvelope(event, rctx.DefaultRoutePolicy(agentkit.SessionScopeChannel))
 		path, err := rtworkspace.ResolveFile(rctx.ApplyEnvelopeToContext(context.Background(), env), ws, "upload/same.txt")
@@ -236,7 +236,7 @@ func TestBufferPinsSessionAndCwdBeforeSessionSwitch(t *testing.T) {
 	}
 	p := &Platform{platformTag: "lark", workspace: ws, sessionStore: store, sessionScope: agentkit.SessionScopeChannel}
 	p.saveAndBuffer("lark:C1", []byte("buffer"), "text/plain", "a.txt")
-	defer p.flushPendingAttachments()
+	defer p.flushAttachments()
 	saved := p.drainPendingAttachments("lark:C1")
 	if len(saved) != 1 || saved[0].Path != filepath.Join(first, "upload", "a.txt") || saved[0].Owner.Conversation != "lark:C1" {
 		t.Fatalf("buffer = %#v", saved)
@@ -264,9 +264,22 @@ func (bufferSlashCommands) Dispatch(context.Context, string, string) (string, er
 func (bufferSlashCommands) List(context.Context) []agentkit.Command                  { return nil }
 func TestHandledSlashDoesNotDiscardBufferedAttachments(t *testing.T) {
 	p := &Platform{platformTag: "lark", commands: bufferSlashCommands{}, inbox: common.NewInbox(1)}
-	defer p.flushPendingAttachments()
+	defer p.flushAttachments()
 	p.dispatchInbound(context.Background(), inboundMessage{sessionID: "lark:C1", content: "/new", presaved: []common.PresavedAttachment{{Path: "/original/a.txt"}}})
 	if got := p.drainPendingAttachments("lark:C1"); len(got) != 1 || got[0].Path != "/original/a.txt" {
 		t.Fatalf("slash discarded original attachment: %v", got)
 	}
+}
+
+func (p *Platform) drainPendingAttachments(session string) []common.PresavedAttachment {
+	p.attachmentMu.Lock()
+	defer p.attachmentMu.Unlock()
+	key := attachmentKey{Session: session}
+	entry := p.attachments[key]
+	if entry == nil {
+		return nil
+	}
+	saved := entry.attachments
+	p.removeAttachmentLocked(key, entry)
+	return saved
 }

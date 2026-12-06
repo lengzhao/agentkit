@@ -25,7 +25,7 @@ func TestDMThreadAttachmentsStartTurns(t *testing.T) {
 				_, _ = w.Write([]byte("attachment payload"))
 			}))
 			defer srv.Close()
-			defer p.flushPendingAttachments()
+			defer p.flushAttachments()
 			p.cfg.DMThreadMode = true
 			p.inbox = common.NewInbox(1)
 			p.workspace = rtworkspace.Static(t.TempDir())
@@ -70,7 +70,7 @@ func TestStandaloneAttachmentsKeepBufferingOutsideDMThreads(t *testing.T) {
 				_, _ = w.Write([]byte("buffered payload"))
 			}))
 			defer srv.Close()
-			defer p.flushPendingAttachments()
+			defer p.flushAttachments()
 			p.cfg.DMThreadMode = tc.dmThreads
 			p.inbox = common.NewInbox(1)
 			p.workspace = rtworkspace.Static(t.TempDir())

@@ -20,81 +20,15 @@ import (
 // keeping memory bounded.
 const defaultPendingAttachTTL = 3 * time.Minute
 
-// pendingAttachEntry holds attachments received for a session that have not
-// yet been paired with a text message. The timer fires to evict the entry
-// after pendingAttachTTL of inactivity so stale buffers don't linger.
-type pendingAttachEntry struct {
-	attachments []common.PresavedAttachment
-	timer       *time.Timer
-}
-
-// bufferAttachment saves the attachment bytes to upload/ and records the
-// resulting workspace path for later merging with a text message. If an entry
-// already exists for the session, the attachment is appended and the TTL
-// timer is reset.
+// bufferAttachment keeps an already-saved reference pinned to its ingress cwd.
+// An empty user key preserves the legacy per-delivery pairing policy.
 func (p *Platform) bufferAttachment(sessionKey string, att common.PresavedAttachment) {
-	p.pendingMu.Lock()
-	defer p.pendingMu.Unlock()
-	if p.pending == nil {
-		p.pending = make(map[string]*pendingAttachEntry)
-	}
-	entry, ok := p.pending[sessionKey]
-	if !ok {
-		entry = &pendingAttachEntry{}
-		p.pending[sessionKey] = entry
-	}
+	p.attachmentMu.Lock()
+	defer p.attachmentMu.Unlock()
+	key := attachmentKey{Session: sessionKey}
+	entry := p.attachmentEntryLocked(key, replyContext{}, "")
 	entry.attachments = append(entry.attachments, att)
-	if entry.timer != nil {
-		entry.timer.Stop()
-	}
-	entry.timer = time.AfterFunc(p.pendingAttachTTL(), func() {
-		p.expirePendingAttachments(sessionKey)
-	})
-	slog.Debug(p.tag()+": buffered pending attachment",
-		"session", sessionKey, "path", att.Path, "pending_count", len(entry.attachments))
-}
-
-// drainPendingAttachments returns and clears buffered attachments for the
-// session. Called when a text message arrives so the attachments can be
-// merged into the same user turn.
-func (p *Platform) drainPendingAttachments(sessionKey string) []common.PresavedAttachment {
-	p.pendingMu.Lock()
-	defer p.pendingMu.Unlock()
-	entry, ok := p.pending[sessionKey]
-	if !ok {
-		return nil
-	}
-	delete(p.pending, sessionKey)
-	if entry.timer != nil {
-		entry.timer.Stop()
-	}
-	return entry.attachments
-}
-
-// expirePendingAttachments drops a stale buffer after the TTL fires.
-func (p *Platform) expirePendingAttachments(sessionKey string) {
-	p.pendingMu.Lock()
-	defer p.pendingMu.Unlock()
-	if entry, ok := p.pending[sessionKey]; ok {
-		if entry.timer != nil {
-			entry.timer.Stop()
-		}
-		delete(p.pending, sessionKey)
-		slog.Debug(p.tag()+": pending attachments expired", "session", sessionKey, "count", len(entry.attachments))
-	}
-}
-
-// flushPendingAttachments stops all pending timers. Called on shutdown so
-// timers don't fire after the platform is gone.
-func (p *Platform) flushPendingAttachments() {
-	p.pendingMu.Lock()
-	defer p.pendingMu.Unlock()
-	for _, entry := range p.pending {
-		if entry.timer != nil {
-			entry.timer.Stop()
-		}
-	}
-	p.pending = make(map[string]*pendingAttachEntry)
+	p.resetAttachmentTimerLocked(key, entry)
 }
 
 // pendingAttachTTL returns the configured TTL, falling back to the default.

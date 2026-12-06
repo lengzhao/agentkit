@@ -164,15 +164,16 @@ func (p *Platform) fetchCardMessage(ctx context.Context, id string) cardMessageS
 	return result
 }
 
-func (p *Platform) processCardInteraction(e interaction.Event) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+func (p *Platform) processCardInteraction(ctx context.Context, e interaction.Event) error {
+	lifetime := ctx
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	e.Platform = p.tag()
 	chatType := ""
 	validRoute := true
 	ttl, _ := common.ParseCardSubmissionTTL(p.cfg.CardSubmissionTTL)
 	processing := common.InteractionProcessing{
-		Submissions: &p.cardSubmissions, SubmissionTTL: ttl, CloseCard: p.closeInteractionCard, NotifyUser: p.notifyInteractionUser,
+		Submissions: &p.cardSubmissions, SubmissionTTL: ttl, CloseCard: bindInteractionLifetime(lifetime, p.closeInteractionCard), NotifyUser: bindInteractionLifetime(lifetime, p.notifyInteractionUser),
 		Mode: p.unknownCardAction, Handlers: p.interactionHandlers,
 		Allowed: func(_ context.Context, e interaction.Event) bool {
 			return validRoute && common.AllowList(p.allowChat, e.ChatID)
@@ -208,6 +209,11 @@ func (p *Platform) processCardInteraction(e interaction.Event) error {
 			})
 		},
 		Forward: func(ctx context.Context, e interaction.Event) error {
+			ctx, cancel := interactionLifetimeContext(lifetime, ctx)
+			defer cancel()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			msg := inboundMessage{sessionID: agentkit.SessionID(e.SessionID), messageID: e.MessageID, userID: e.UserID, rctx: replyContext{messageID: e.MessageID, chatID: e.ChatID, chatType: chatType, sessionKey: e.SessionID}}
 			p.storeDelivery(msg.sessionID, msg.rctx)
 			event := common.InboundFromContent(p.agentID, p.inboundRoute(msg), e.UserID, common.FormatInteraction(e), "", nil, nil, nil, nil, common.InboundOptsFor(p.workspace))
@@ -307,4 +313,26 @@ func (p *Platform) enrichCardInteraction(ctx context.Context, e *interaction.Eve
 		slog.Info(p.tag()+": original card unavailable", "message_id", e.MessageID, "status", e.CardStatus, "reason", e.CardError)
 	}
 	return chatType, true
+}
+
+// Common interaction delivery may outlive enrichment's timeout, but never the
+// platform worker that owns it.
+func interactionLifetimeContext(lifetime, work context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(work)
+	stop := context.AfterFunc(lifetime, cancel)
+	if lifetime.Err() != nil {
+		cancel()
+	}
+	return ctx, func() { stop(); cancel() }
+}
+
+func bindInteractionLifetime(lifetime context.Context, fn func(context.Context, interaction.Event, string) error) func(context.Context, interaction.Event, string) error {
+	return func(ctx context.Context, e interaction.Event, text string) error {
+		ctx, cancel := interactionLifetimeContext(lifetime, ctx)
+		defer cancel()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fn(ctx, e, text)
+	}
 }
