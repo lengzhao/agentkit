@@ -176,6 +176,9 @@ func resolveYAMLReported(interpDir string, base []byte, overlays [][]byte, opts 
 			return nil, fmt.Errorf("required instance %q did not survive resolution", id)
 		}
 	}
+	if err := validatePlatformScopes(resolved); err != nil {
+		return nil, err
+	}
 	return yaml.Marshal(resolved)
 }
 

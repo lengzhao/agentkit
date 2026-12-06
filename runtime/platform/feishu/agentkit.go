@@ -132,17 +132,21 @@ type Deps struct {
 }
 
 type inboundMessage struct {
-	sessionID    agentkit.SessionID
-	messageID    string
-	userID       string
-	content      string
-	extraContent string
-	images       []common.ImageAttachment
-	files        []common.FileAttachment
-	audio        *common.AudioAttachment
-	presaved     []common.PresavedAttachment
-	mentions     []*larkim.MentionEvent
-	rctx         replyContext
+	sessionID      agentkit.SessionID
+	messageID      string
+	userID         string
+	content        string
+	extraContent   string
+	images         []common.ImageAttachment
+	files          []common.FileAttachment
+	audio          *common.AudioAttachment
+	presaved       []common.PresavedAttachment
+	uploads        []agentkit.InboundUpload
+	deferredEntry  *attachmentEntry
+	deferredCount  int
+	deferredOffset uint64
+	mentions       []*larkim.MentionEvent
+	rctx           replyContext
 }
 
 func (msg inboundMessage) inboundRoute(platform string) agentkit.SessionRouteInput {
@@ -352,13 +356,25 @@ func (p *Platform) PermissionCapability() permission.Capability {
 
 func (p *Platform) Receive(ctx context.Context) (agentkit.MessageEvent, error) {
 	p.startOnce.Do(func() {
-		runCtx, cancel := context.WithCancel(ctx)
-		p.cancel = cancel
-		go p.run(runCtx)
+		p.runCtx, p.cancel = context.WithCancel(ctx)
+		p.runDone = make(chan struct{})
+		go func() {
+			p.runErr = p.run(p.runCtx)
+			p.cancel()
+			close(p.runDone)
+		}()
 	})
-	event, err := p.inbox.Receive(ctx)
+	receiveCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(p.runCtx, cancel)
+	defer stop()
+	event, err := p.inbox.Receive(receiveCtx)
 	if err != nil {
-		return agentkit.MessageEvent{}, err
+		if ctx.Err() != nil {
+			return agentkit.MessageEvent{}, ctx.Err()
+		}
+		<-p.runDone
+		return agentkit.MessageEvent{}, p.runErr
 	}
 	if event.Message.Role == "" && len(event.Reply) == 0 {
 		return agentkit.MessageEvent{}, nil
@@ -417,10 +433,12 @@ func (p *Platform) Send(ctx context.Context, event agentkit.OutboundEvent) error
 	}
 }
 
-func (p *Platform) run(ctx context.Context) {
+func (p *Platform) run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer func() { cancel(); p.stopRuntime() }()
 	p.ingressExecutor().Bind(ctx)
 	if !p.shouldUseWebhookMode() {
-		if openID, err := p.fetchBotOpenID(); err != nil {
+		if openID, err := p.fetchBotOpenID(ctx); err != nil {
 			slog.Warn(p.platformTag+": failed to get bot open_id, group chat filtering disabled", "error", err)
 		} else {
 			p.botOpenID = openID
@@ -453,19 +471,34 @@ func (p *Platform) run(ctx context.Context) {
 		slog.Info(p.platformTag + ": interactive card mode enabled, ensure card.action.trigger event is subscribed in Feishu console")
 	}
 
+	var transportDone <-chan error
 	if p.shouldUseWebhookMode() {
-		_ = p.startWebhookMode()
+		transportDone = p.startWebhookMode()
 	} else {
-		_ = p.startWebSocketMode(ctx)
+		transportDone = p.startWebSocketMode(ctx)
 	}
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-transportDone:
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil {
+			err = fmt.Errorf("transport stopped unexpectedly")
+		}
+		return fmt.Errorf("%s transport: %w", p.tag(), err)
+	}
+}
+
+func (p *Platform) stopRuntime() {
 	ingressStopCtx, stopIngress := context.WithTimeout(context.Background(), 10*time.Second)
 	if err := p.ingressExecutor().Stop(ingressStopCtx); err != nil {
 		slog.Warn(p.tag()+": ingress shutdown did not finish", "error", err)
 	}
 	stopIngress()
-	p.flushPendingAttachments()
-	p.flushDeferredAttachments()
+	p.flushAttachments()
+	p.streams.Range(func(key, _ any) bool { p.clearStreamState(key.(agentkit.SessionID)); return true })
 	if p.wsClient != nil {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -517,8 +550,7 @@ func (p *Platform) dispatchInbound(ctx context.Context, msg inboundMessage) {
 		}
 		switch outcome.Kind {
 		case common.SlashHandled:
-			// A command (especially /new or /cwd) is not the text paired with
-			// buffered files. Retain their original owner for the next real input.
+			// Explicit saved references supplied by embedded callers stay pending.
 			for _, a := range msg.presaved {
 				p.bufferAttachment(string(msg.sessionID), a)
 			}
@@ -535,6 +567,17 @@ func (p *Platform) dispatchInbound(ctx context.Context, msg inboundMessage) {
 		}
 	}
 
+	p.attachmentMu.Lock()
+	savedKey := attachmentKey{Session: string(msg.sessionID)}
+	savedEntry := p.attachments[savedKey]
+	savedCount := 0
+	var savedOffset uint64
+	if savedEntry != nil {
+		savedCount = len(savedEntry.attachments)
+		savedOffset = savedEntry.savedOffset
+		msg.presaved = append(msg.presaved, savedEntry.attachments...)
+	}
+	p.attachmentMu.Unlock()
 	var acceptedOwner agentkit.SessionID
 	if p.inboundPolicy != nil {
 		acceptedOwner, _ = p.ingressContext(ctx, msg.rctx, msg.userID)
@@ -561,6 +604,13 @@ func (p *Platform) dispatchInbound(ctx context.Context, msg inboundMessage) {
 		msg.content, msg.extraContent, msg.images, msg.files, msg.audio, nil,
 		opts,
 	)
+	for _, u := range msg.uploads {
+		if strings.HasPrefix(u.MIME, "image/") {
+			u.ContentIndex = len(event.Message.Content)
+			event.Message.Content = append(event.Message.Content, agentkit.ContentPart{Type: "image_url", MIME: u.MIME})
+		}
+		event.Uploads = append(event.Uploads, u)
+	}
 	event = enrichInboundActorFromProfile(common.WithMetadata(event, metadata))
 	// Carry the verified owner through runner active-session resolution. A /new
 	// between admission and materialization must not move buffered uploads.
@@ -573,9 +623,13 @@ func (p *Platform) dispatchInbound(ctx context.Context, msg inboundMessage) {
 	}
 	if err := p.inbox.Push(ctx, event); err != nil {
 		slog.Warn(p.tag()+": inbound queue rejected input", "message_id", msg.messageID, "error", err)
-	} else if p.inboundPolicy != nil && text != "" {
-		p.rememberIngressText(acceptedOwner)
-		p.commitDeferred(msg, acceptedOwner)
+		common.ReleaseInboundUploads(event)
+	} else {
+		p.commitSavedAttachments(savedKey, savedEntry, savedCount, savedOffset)
+		if p.inboundPolicy != nil && text != "" {
+			p.rememberIngressText(acceptedOwner)
+			p.commitDeferred(msg, acceptedOwner)
+		}
 	}
 }
 
@@ -770,7 +824,7 @@ func assistantText(msg agentkit.ModelMessage) string {
 	return string(b)
 }
 
-func (p *Platform) startWebSocketMode(ctx context.Context) error {
+func (p *Platform) startWebSocketMode(ctx context.Context) <-chan error {
 	wsOpts := []larkws.ClientOption{
 		larkws.WithEventHandler(p.eventHandler),
 		larkws.WithLogLevel(larkcore.LogLevelInfo),
@@ -778,11 +832,7 @@ func (p *Platform) startWebSocketMode(ctx context.Context) error {
 		larkws.WithDomain(p.domain),
 	}
 	p.wsClient = larkws.NewClient(p.appID, p.appSecret, wsOpts...)
-	go func() {
-		if err := p.wsClient.Start(ctx); err != nil && ctx.Err() == nil {
-			slog.Error(p.tag()+": websocket error", "error", err)
-		}
-	}()
-	slog.Info(p.tag() + ": websocket started")
-	return nil
+	done := make(chan error, 1)
+	go func() { done <- p.wsClient.Start(ctx) }()
+	return done
 }

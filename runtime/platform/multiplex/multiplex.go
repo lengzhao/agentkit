@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/lengzhao/agentkit"
+	"github.com/lengzhao/agentkit/runtime/platform/common"
 	"github.com/lengzhao/agentkit/runtime/rctx"
 )
 
@@ -137,14 +138,22 @@ func (m *Platform) readPlatform(ctx context.Context, id string, p agentkit.Platf
 	for {
 		event, err := p.Receive(ctx)
 		if err != nil {
-			m.inbox <- incoming{id: id, err: err}
+			select {
+			case m.inbox <- incoming{id: id, err: err}:
+			case <-ctx.Done():
+			}
 			return
 		}
 		event.Envelope.Route.Instance = id
 		if event.Envelope.Route.Platform == "" {
 			event.Envelope.Route.Platform = p.(agentkit.PlatformIdentifier).PlatformID()
 		}
-		m.inbox <- incoming{id: id, event: event}
+		select {
+		case m.inbox <- incoming{id: id, event: event}:
+		case <-ctx.Done():
+			common.ReleaseInboundUploads(event)
+			return
+		}
 	}
 }
 
