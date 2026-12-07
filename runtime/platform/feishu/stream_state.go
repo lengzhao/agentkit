@@ -9,21 +9,22 @@ import (
 
 // streamState holds one reply card and its per-turn presentation state.
 type streamState struct {
-	mu                 sync.Mutex
-	progressHandle     any
-	bodyText           string
-	committedBodyText  string
-	finalizedBodyText  string
-	finalizedSteps     []toolStep
-	thinking           string
-	steps              []toolStep
-	toolStepIdx        map[int]int
-	status             cardStatus
-	startedAt          time.Time
-	progressStartedAt  time.Time
-	lastProgressUpdate time.Time
-	bodyFlushTimer     *time.Timer
-	keepaliveTimer     *time.Timer
+	mu                  sync.Mutex
+	progressHandle      any
+	bodyText            string
+	messageBodyStreamed bool
+	committedBodyText   string
+	finalizedBodyText   string
+	finalizedSteps      []toolStep
+	thinking            string
+	steps               []toolStep
+	toolStepIdx         map[int]int
+	status              cardStatus
+	startedAt           time.Time
+	progressStartedAt   time.Time
+	lastProgressUpdate  time.Time
+	bodyFlushTimer      *time.Timer
+	keepaliveTimer      *time.Timer
 	// 卡片创建失败退避：连续失败次数与下次允许重试的时间，避免网关持续故障时
 	// 每个流式 delta 都打一次创建 API。
 	createFailCount int

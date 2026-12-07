@@ -700,6 +700,7 @@ Keep each section concise. Preserve exact file paths, function names, and error 
 
 | config 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
+| `eventRoutes` | `map[string]common.EventRoute` | — | EventRoutes enables native business-event delivery with an optional strict Agent target. Empty objects retain binding/default routing. |
 | `AgentRoutingConfig` | `common.AgentRoutingConfig` | — |  |
 | `appId` | `string` | — |  |
 | `appSecret` | `string` | — |  |
@@ -759,6 +760,7 @@ Keep each section concise. Preserve exact file paths, function names, and error 
 
 | config 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
+| `eventRoutes` | `map[string]common.EventRoute` | — | EventRoutes enables native business-event delivery with an optional strict Agent target. Empty objects retain binding/default routing. |
 | `AgentRoutingConfig` | `common.AgentRoutingConfig` | — |  |
 | `appId` | `string` | — |  |
 | `appSecret` | `string` | — |  |
@@ -825,7 +827,7 @@ Keep each section concise. Preserve exact file paths, function names, and error 
 | `modelProvider` | `string` | — | ModelProvider is config.modelProvider. set_model rejects any other provider. |
 | `baseUrl` | `string` | — | BaseURL is config.baseUrl, echoed on get_state. |
 | `wireApi` | `string` | — | WireAPI is config.wireApi, echoed as model.api. |
-| `allowedModels` | `map[string]jsontext.Value` | — | AllowedModels lists model ids set_model may select, besides Model. An empty map allows only Model. |
+| `allowedModels` | `map[string]json.RawMessage` | — | AllowedModels lists model ids set_model may select, besides Model. An empty map allows only Model. |
 
 | deps 字段 | 类型 | 说明 |
 |---|---|---|
@@ -838,6 +840,7 @@ Keep each section concise. Preserve exact file paths, function names, and error 
 
 | config 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
+| `eventRoutes` | `map[string]common.EventRoute` | — | EventRoutes enables native business-event delivery with an optional strict Agent target. |
 | `AgentRoutingConfig` | `common.AgentRoutingConfig` | — |  |
 | `botToken` | `string` | — |  |
 | `botTokenRef` | `string` | — |  |
@@ -869,6 +872,7 @@ Keep each section concise. Preserve exact file paths, function names, and error 
 
 | config 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
+| `agentId` | `agentkit.AgentID` | — | AgentID optionally selects a strict AgentKit target for task wakes. Empty retains legacy bindings and steering. |
 | `baseUrl` | `string` | — | BaseURL is the Taskloom API root, e.g. http://taskloom:8899/v1. |
 | `authorizationEnv` | `string` | `TASKLOOM_AUTHORIZATION` | AuthorizationEnv names the environment variable holding the full Authorization header value ("Bearer <secret>"); the secret never sits in config. Default TASKLOOM_AUTHORIZATION. |
 | `pollSeconds` | `int` | `3` | PollSeconds is how often the change feed is read. Polling the feed costs one small HTTP request; the model is only woken when a task needs it. |

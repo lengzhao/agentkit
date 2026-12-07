@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/lengzhao/agentkit"
+	"github.com/lengzhao/agentkit/cap/ingress"
 	"github.com/lengzhao/agentkit/cap/permission"
 	capschedule "github.com/lengzhao/agentkit/cap/schedule"
 	captelemetry "github.com/lengzhao/agentkit/cap/telemetry"
@@ -393,8 +394,11 @@ func permissionCapability(platform agentkit.Platform, platformID string) permiss
 // event. Schedule-fired turns stay non-interactive even when delivery routes back
 // to an interactive platform (e.g. chat-api for send), so cron jobs never block on
 // ask_user.
-func inboundPermissionCapability(platform agentkit.Platform, event agentkit.MessageEvent) permission.Capability {
+func inboundPermissionCapability(platform agentkit.Platform, event agentkit.MessageEvent, delivery *ingress.EventDelivery) permission.Capability {
 	cap := permissionCapability(platform, event.Envelope.Route.Instance)
+	if delivery != nil && !delivery.AllowInteraction {
+		cap.Interactive = false
+	}
 	if capschedule.IsFireTurn(event.Envelope.Metadata) {
 		cap.Interactive = false
 	}

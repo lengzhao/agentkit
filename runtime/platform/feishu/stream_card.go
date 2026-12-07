@@ -422,6 +422,7 @@ func (p *Platform) handleRichStreamMessageStart(ctx context.Context, streamKey a
 		st.bodyText = ""
 	}
 	st.toolStepIdx = make(map[int]int)
+	st.messageBodyStreamed = false
 	if st.status == "" || st.status == cardStatusThinking {
 		st.status = cardStatusWorking
 	}
@@ -459,6 +460,15 @@ func (p *Platform) handleRichStreamUpdate(ctx context.Context, sessionID agentki
 	if seg == streamSegmentBody {
 		return p.handleRichBodyDelta(ctx, sessionID, ame.Delta)
 	}
+	if startsNonBodySegment(ame.Type) {
+		// ACP agents interleave text and tool calls inside one message without
+		// message boundaries; close the in-flight paragraph so the next text
+		// step starts on its own instead of being glued to the previous one.
+		st := p.richStreamState(sessionID)
+		st.lock()
+		st.commitInflightBodyText()
+		st.unlock()
+	}
 	if seg == streamSegmentNone {
 		return nil
 	}
@@ -467,6 +477,15 @@ func (p *Platform) handleRichStreamUpdate(ctx context.Context, sessionID agentki
 	changed := p.applyRichStreamEvent(st, ame)
 	st.unlock()
 	return p.maybeFlushRichCard(ctx, sessionID, changed)
+}
+
+func startsNonBodySegment(t agentkit.AssistantMessageEventType) bool {
+	switch t {
+	case agentkit.AssistantEventToolCallStart, agentkit.AssistantEventThinkingStart:
+		return true
+	default:
+		return false
+	}
 }
 
 func stopStreamTimer(t **time.Timer) {
@@ -531,6 +550,7 @@ func (p *Platform) handleRichBodyDelta(ctx context.Context, sessionID agentkit.S
 	st := p.richStreamState(sessionID)
 	st.lock()
 	prevStatus := st.status
+	st.messageBodyStreamed = true
 	st.bodyText += delta
 	displayBody := st.richCardDisplayBody()
 	st.finalizedBodyText = displayBody
@@ -839,7 +859,9 @@ func (p *Platform) handleRichStreamMessageEnd(ctx context.Context, event agentki
 	st := p.streamState(streamKey)
 	st.lock()
 	bodyText := st.bodyText
-	if bodyText == "" {
+	// Earlier messages may already be committed. Only this message's streamed
+	// body suppresses fallback, including text committed before a tool call.
+	if bodyText == "" && !st.messageBodyStreamed {
 		bodyText = fallbackText
 	}
 	if bodyText != "" {

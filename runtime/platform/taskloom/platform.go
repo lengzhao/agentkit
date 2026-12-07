@@ -29,6 +29,9 @@ import (
 	"time"
 
 	"github.com/lengzhao/agentkit"
+	"github.com/lengzhao/agentkit/cap/ingress"
+	rtingress "github.com/lengzhao/agentkit/runtime/ingress"
+	"github.com/lengzhao/agentkit/runtime/platform/common"
 	"github.com/lengzhao/agentkit/runtime/rctx"
 )
 
@@ -36,6 +39,8 @@ const platformID = "taskloom"
 
 // Config wires the platform to one Taskloom deployment and one Agent credential.
 type Config struct {
+	// AgentID optionally selects a strict AgentKit target for task wakes. Empty retains legacy bindings and steering.
+	AgentID agentkit.AgentID `json:"agentId,omitempty"`
 	// BaseURL is the Taskloom API root, e.g. http://taskloom:8899/v1.
 	BaseURL string `json:"baseUrl"`
 	// AuthorizationEnv names the environment variable holding the full
@@ -89,6 +94,7 @@ type taskState struct {
 }
 
 type Platform struct {
+	common.InstanceIdentity
 	cfg    Config
 	api    *client
 	poll   time.Duration
@@ -320,7 +326,16 @@ func (p *Platform) event(taskID, text string) agentkit.MessageEvent {
 		Role:    "user",
 		Content: []agentkit.ContentPart{{Type: "text", Text: text}},
 	}}
-	return rctx.WithInboundRoute(ev, agentkit.SessionRouteInput{Platform: platformID, Instance: platformID, ChannelID: taskID})
+	instance := p.PlatformInstance()
+	if instance == "" {
+		instance = platformID
+	}
+	ev = rctx.WithInboundRoute(ev, agentkit.SessionRouteInput{Platform: platformID, Instance: instance, ChannelID: taskID})
+	if target := agentkit.AgentID(strings.TrimSpace(string(p.cfg.AgentID))); target != "" {
+		ev.Envelope.AgentID = target
+		ev = rtingress.WithEventDelivery(ev, ingress.EventDelivery{Type: "task.ready", ExplicitAgent: true})
+	}
+	return ev
 }
 
 // Send only logs turn outcomes: the Agent reports to people through Taskloom

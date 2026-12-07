@@ -13,6 +13,7 @@ import (
 	"github.com/lengzhao/agentkit"
 	capschedule "github.com/lengzhao/agentkit/cap/schedule"
 	capsession "github.com/lengzhao/agentkit/cap/session"
+	rtingress "github.com/lengzhao/agentkit/runtime/ingress"
 	"github.com/lengzhao/agentkit/runtime/platform/common"
 	"github.com/lengzhao/agentkit/runtime/rctx"
 	"github.com/lengzhao/agentkit/runtime/telemetry"
@@ -72,7 +73,12 @@ func (r *Root) handleInbound(ctx context.Context, sched *scheduler, event agentk
 	ctx = rctx.ApplyEnvelopeToContext(ctx, env)
 	scoped := event
 	scoped.Envelope = env
-	agentID, err := r.resolveAgentID(ctx, scoped, agentkit.SessionID(conversation))
+	delivery, err := rtingress.EventDeliveryFrom(scoped.Envelope.Metadata)
+	if err != nil {
+		r.reportInboundError(ctx, env, event, err)
+		return
+	}
+	agentID, err := r.resolveAgentID(ctx, scoped, agentkit.SessionID(conversation), delivery)
 	if err != nil {
 		r.reportInboundError(ctx, env, event, err)
 		return
@@ -93,7 +99,7 @@ func (r *Root) handleInbound(ctx context.Context, sched *scheduler, event agentk
 		)
 		return
 	}
-	if event.Message.Role != "" {
+	if event.Message.Role != "" && delivery == nil {
 		r.loop.SupersedePendingForInbound(scoped)
 	}
 	if event.Message.Role == "" {
@@ -112,6 +118,7 @@ func (r *Root) handleInbound(ctx context.Context, sched *scheduler, event agentk
 	// A sequential platform may have observed turn/end before loop teardown
 	// clears its busy flag. Preserve that input as a new scheduler request.
 	queueTurn, _ := scoped.Envelope.Metadata[agentkit.MetadataQueueTurn].(bool)
+	queueTurn = queueTurn || delivery != nil
 	if r.loop.IsSessionBusy(agentkit.SessionID(conversation)) && !subagentComplete && !queueTurn && len(scoped.Uploads) == 0 && len(scoped.Attachments) == 0 {
 		if r.tryStopBusyInbound(ctx, scoped) {
 			return
@@ -183,7 +190,7 @@ func (r *Root) handleInbound(ctx context.Context, sched *scheduler, event agentk
 	sched.submit(ctx, agentkit.LoopRequest{
 		Event:      scoped,
 		Emit:       emit,
-		Capability: inboundPermissionCapability(r.platform, scoped),
+		Capability: inboundPermissionCapability(r.platform, scoped, delivery),
 	})
 }
 

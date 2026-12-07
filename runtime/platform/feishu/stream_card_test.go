@@ -3,6 +3,7 @@ package feishu
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -161,6 +162,32 @@ func TestRichCardMessageStartPreservesToolSteps(t *testing.T) {
 	}
 	if st.committedBodyText != "partial answer" {
 		t.Fatalf("committedBodyText = %q, want partial answer preserved", st.committedBodyText)
+	}
+}
+
+func TestRichStreamToolCallStartSeparatesInterleavedText(t *testing.T) {
+	// ACP agents stream text → tool → text inside one message; each text step
+	// must render as its own paragraph rather than being glued together.
+	p := &Platform{useInteractiveCard: true}
+	sessionID := agentkit.SessionID("session-interleaved-text")
+	st := p.richStreamState(sessionID)
+	st.lock()
+	st.bodyText = "第一步说明。"
+	st.unlock()
+
+	for _, typ := range []agentkit.AssistantMessageEventType{agentkit.AssistantEventToolCallStart, agentkit.AssistantEventThinkingStart} {
+		if err := p.handleRichStreamUpdate(context.Background(), sessionID, agentkit.OutboundEvent{}, agentkit.AssistantMessageEvent{Type: typ}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	st.lock()
+	st.bodyText = "第二步说明。"
+	got := st.richCardDisplayBody()
+	st.unlock()
+	want := "第一步说明。" + richCardBodySegmentSeparator + "第二步说明。"
+	if got != want {
+		t.Fatalf("display body = %q, want %q", got, want)
 	}
 }
 
@@ -706,5 +733,37 @@ func TestRichMessageEndSkipsCardForEmptySegment(t *testing.T) {
 	st.unlock()
 	if handle != nil {
 		t.Fatal("empty message segment must not create a progress card")
+	}
+}
+
+func TestRichMessageEndFallbackIsScopedToCurrentMessage(t *testing.T) {
+	for _, streamed := range []bool{false, true} {
+		t.Run(fmt.Sprint(streamed), func(t *testing.T) {
+			p := &Platform{useInteractiveCard: true}
+			event := agentkit.OutboundEvent{Type: agentkit.EventMessageEnd, Data: rctx.MarshalOutboundData(agentkit.MessageEndPayload{Message: agentkit.ModelMessage{Role: "assistant", Content: []agentkit.ContentPart{{Type: "text", Text: "second message"}}}})}
+			key := p.streamKeyForOutbound(event)
+			// Exercise the real prior-message and current-message transitions.
+			if err := p.handleRichBodyDelta(context.Background(), key, "first message"); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.handleRichStreamMessageStart(context.Background(), key); err != nil {
+				t.Fatal(err)
+			}
+			if streamed {
+				if err := p.handleRichBodyDelta(context.Background(), key, "second message"); err != nil {
+					t.Fatal(err)
+				}
+				if err := p.handleRichStreamUpdate(context.Background(), key, event, agentkit.AssistantMessageEvent{Type: agentkit.AssistantEventToolCallStart}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := p.handleRichStreamMessageEnd(context.Background(), event); err != nil {
+				t.Fatal(err)
+			}
+			st := p.streamState(key)
+			if !strings.Contains(st.finalizedBodyText, "first message") || strings.Count(st.finalizedBodyText, "second message") != 1 {
+				t.Fatalf("body=%q", st.finalizedBodyText)
+			}
+		})
 	}
 }
