@@ -10,6 +10,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"go/ast"
@@ -249,6 +250,23 @@ func fieldType(f pluginkit.FieldDescription) string {
 func formatType(t reflect.Type) string {
 	if t == nil {
 		return "-"
+	}
+	// Newer JSON implementations alias RawMessage to jsontext.Value. Keep the
+	// catalog spelling stable across toolchains, including inside containers.
+	if t == reflect.TypeOf(json.RawMessage{}) {
+		return "json.RawMessage"
+	}
+	if t.Name() == "" {
+		switch t.Kind() {
+		case reflect.Map:
+			return "map[" + formatType(t.Key()) + "]" + formatType(t.Elem())
+		case reflect.Slice:
+			return "[]" + formatType(t.Elem())
+		case reflect.Array:
+			return fmt.Sprintf("[%d]%s", t.Len(), formatType(t.Elem()))
+		case reflect.Pointer:
+			return "*" + formatType(t.Elem())
+		}
 	}
 	return t.String()
 }
