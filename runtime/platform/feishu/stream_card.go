@@ -479,9 +479,12 @@ func (p *Platform) handleRichStreamUpdate(ctx context.Context, sessionID agentki
 	return p.maybeFlushRichCard(ctx, sessionID, changed)
 }
 
+// startsNonBodySegment reports events that end the current text paragraph.
+// ThinkingDelta is included because ACP emits thoughts without ThinkingStart;
+// committing is a no-op once the in-flight body is empty.
 func startsNonBodySegment(t agentkit.AssistantMessageEventType) bool {
 	switch t {
-	case agentkit.AssistantEventToolCallStart, agentkit.AssistantEventThinkingStart:
+	case agentkit.AssistantEventToolCallStart, agentkit.AssistantEventThinkingStart, agentkit.AssistantEventThinkingDelta:
 		return true
 	default:
 		return false

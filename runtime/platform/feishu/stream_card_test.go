@@ -191,6 +191,28 @@ func TestRichStreamToolCallStartSeparatesInterleavedText(t *testing.T) {
 	}
 }
 
+func TestRichStreamThinkingDeltaWithoutStartSeparatesText(t *testing.T) {
+	// ACP emits thought chunks as ThinkingDelta only (no ThinkingStart).
+	p := &Platform{useInteractiveCard: true}
+	sessionID := agentkit.SessionID("session-acp-thinking-delta")
+	st := p.richStreamState(sessionID)
+	st.lock()
+	st.bodyText = "先说明。"
+	st.unlock()
+
+	if err := p.handleRichStreamUpdate(context.Background(), sessionID, agentkit.OutboundEvent{}, agentkit.AssistantMessageEvent{Type: agentkit.AssistantEventThinkingDelta, Delta: "plan"}); err != nil {
+		t.Fatal(err)
+	}
+
+	st.lock()
+	st.bodyText = "再执行。"
+	got := st.richCardDisplayBody()
+	st.unlock()
+	if want := "先说明。" + richCardBodySegmentSeparator + "再执行。"; got != want {
+		t.Fatalf("display body = %q, want %q", got, want)
+	}
+}
+
 func TestRichCardDisplayBodyJoinsCommittedAndInflight(t *testing.T) {
 	t.Parallel()
 	st := &streamState{committedBodyText: "first", bodyText: "second"}
