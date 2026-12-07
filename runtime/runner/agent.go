@@ -2,14 +2,24 @@ package runner
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"github.com/lengzhao/agentkit"
+	"github.com/lengzhao/agentkit/cap/ingress"
 	capschedule "github.com/lengzhao/agentkit/cap/schedule"
 	"github.com/lengzhao/agentkit/runtime/rctx"
 	"github.com/lengzhao/agentkit/runtime/session/sessbind"
 )
 
-func (r *Root) resolveAgentID(ctx context.Context, event agentkit.MessageEvent, conversation agentkit.SessionID) (agentkit.AgentID, error) {
+func (r *Root) resolveAgentID(ctx context.Context, event agentkit.MessageEvent, conversation agentkit.SessionID, delivery *ingress.EventDelivery) (agentkit.AgentID, error) {
+	if delivery != nil && delivery.ExplicitAgent {
+		id := agentkit.AgentID(strings.TrimSpace(string(event.Envelope.AgentID)))
+		if id == "" {
+			return "", fmt.Errorf("explicit event delivery requires agentId")
+		}
+		return id, nil
+	}
 	// entryKey keys the channel-scoped agent bind (/agent -c); keep it at channel
 	// granularity so a bind set in one thread resolves from every thread.
 	entryKey := rctx.ChannelEntryKeyFromContext(ctx)

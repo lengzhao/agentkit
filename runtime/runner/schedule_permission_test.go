@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/lengzhao/agentkit"
+	"github.com/lengzhao/agentkit/cap/ingress"
 	"github.com/lengzhao/agentkit/cap/permission"
 )
 
@@ -62,7 +63,7 @@ func TestInboundPermissionCapabilityScheduleFireNonInteractive(t *testing.T) {
 	}
 
 	event := agentkit.MessageEvent{Envelope: agentkit.TurnEnvelope{Route: agentkit.RouteRef{Instance: "chat-api"}, Metadata: scheduleFireMetadata()}}
-	cap := inboundPermissionCapability(router, event)
+	cap := inboundPermissionCapability(router, event, nil)
 	if cap.Interactive {
 		t.Fatalf("schedule fire cap = %+v, want non-interactive", cap)
 	}
@@ -71,7 +72,7 @@ func TestInboundPermissionCapabilityScheduleFireNonInteractive(t *testing.T) {
 	}
 
 	plain := agentkit.MessageEvent{Envelope: agentkit.TurnEnvelope{Route: agentkit.RouteRef{Instance: "chat-api"}}}
-	cap = inboundPermissionCapability(router, plain)
+	cap = inboundPermissionCapability(router, plain, nil)
 	if !cap.Interactive {
 		t.Fatalf("normal inbound cap = %+v, want interactive", cap)
 	}
@@ -83,8 +84,32 @@ func TestInboundPermissionCapabilityLeafPlatform(t *testing.T) {
 		cap: permission.Capability{Interactive: true},
 	}
 	event := agentkit.MessageEvent{Envelope: agentkit.TurnEnvelope{Route: agentkit.RouteRef{Instance: "cli"}, Metadata: scheduleFireMetadata()}}
-	cap := inboundPermissionCapability(plat, event)
+	cap := inboundPermissionCapability(plat, event, nil)
 	if cap.Interactive {
 		t.Fatalf("schedule fire cap = %+v, want non-interactive", cap)
+	}
+}
+
+func TestInboundPermissionCapabilityEventDelivery(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		delivery *ingress.EventDelivery
+		want     bool
+	}{
+		{"legacy", nil, true},
+		{"event default", &ingress.EventDelivery{Type: "changed"}, false},
+		{"event opt in", &ingress.EventDelivery{Type: "changed", AllowInteraction: true}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &stubCapablePlatform{cap: permission.Capability{Interactive: true}}
+			event := agentkit.MessageEvent{}
+			if got := inboundPermissionCapability(p, event, tc.delivery); got.Interactive != tc.want {
+				t.Fatalf("cap=%+v want interactive=%v", got, tc.want)
+			}
+			p.cap.Interactive = false
+			if got := inboundPermissionCapability(p, event, tc.delivery); got.Interactive {
+				t.Fatal("event elevated platform capability")
+			}
+		})
 	}
 }

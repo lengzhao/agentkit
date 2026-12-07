@@ -23,6 +23,7 @@ import (
 	"github.com/lengzhao/agentkit/cap/permission"
 	capsession "github.com/lengzhao/agentkit/cap/session"
 	"github.com/lengzhao/agentkit/cap/workspace"
+	rtingress "github.com/lengzhao/agentkit/runtime/ingress"
 	"github.com/lengzhao/agentkit/runtime/platform/common"
 	"github.com/lengzhao/agentkit/runtime/rctx"
 )
@@ -30,6 +31,8 @@ import (
 var errNotSupported = fmt.Errorf("feishu: not supported")
 
 type Config struct {
+	// EventRoutes enables native business-event delivery with an optional strict Agent target. Empty objects retain binding/default routing.
+	EventRoutes map[string]common.EventRoute `json:"eventRoutes,omitempty"`
 	common.AgentRoutingConfig
 	AppID                 string `json:"appId"`
 	AppSecret             string `json:"appSecret"`
@@ -115,6 +118,11 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("platform feishu/lark unknownCardAction must be forward or ignore, got %q", c.UnknownCardAction)
 	}
+	reserved := append([]string(nil), c.ForwardEventsToAgent...)
+	reserved = append(reserved, "im.message.receive_v1", "im.message.recalled_v1", "im.message.message_read_v1", "im.chat.access_event.bot_p2p_chat_entered_v1", "p2p_chat_create", "im.message.reaction.created_v1", "im.message.reaction.deleted_v1", "card.action.trigger", "application.bot.menu_v6")
+	if err := common.ValidateEventRoutes(c.EventRoutes, reserved); err != nil {
+		return err
+	}
 	_, err := common.ParseCardSubmissionTTL(c.CardSubmissionTTL)
 	return err
 }
@@ -132,6 +140,8 @@ type Deps struct {
 }
 
 type inboundMessage struct {
+	eventDelivery  *ingress.EventDelivery
+	eventAgent     agentkit.AgentID
 	sessionID      agentkit.SessionID
 	messageID      string
 	userID         string
@@ -524,9 +534,9 @@ func (p *Platform) dispatchCoreMessage(ctx context.Context, msg *inboundMessage)
 	p.dispatchInbound(ctx, *msg)
 }
 
-func (p *Platform) dispatchInbound(ctx context.Context, msg inboundMessage) {
+func (p *Platform) dispatchInbound(ctx context.Context, msg inboundMessage) error {
 	if ctx.Err() != nil {
-		return
+		return ctx.Err()
 	}
 	if msg.messageID != "" && p.reactionEmoji != "" {
 		msg.rctx.processingReactionID = p.addReaction(msg.messageID)
@@ -546,7 +556,7 @@ func (p *Platform) dispatchInbound(ctx context.Context, msg inboundMessage) {
 		if err != nil {
 			_ = p.sendText(ctx, msg.sessionID, fmt.Sprintf("命令执行失败: %v", err))
 			p.addDoneReactionForSession(msg.sessionID)
-			return
+			return nil
 		}
 		switch outcome.Kind {
 		case common.SlashHandled:
@@ -558,7 +568,7 @@ func (p *Platform) dispatchInbound(ctx context.Context, msg inboundMessage) {
 				_ = p.sendText(ctx, msg.sessionID, outcome.Reply)
 			}
 			p.addDoneReactionForSession(msg.sessionID)
-			return
+			return nil
 		case common.SlashForward:
 			if outcome.Reply != "" {
 				_ = p.sendText(ctx, msg.sessionID, outcome.Reply)
@@ -589,7 +599,7 @@ func (p *Platform) dispatchInbound(ctx context.Context, msg inboundMessage) {
 			if p.client != nil {
 				_ = p.sendText(ctx, msg.sessionID, "待处理文件属于之前的会话，请在当前会话重新上传。")
 			}
-			return
+			return nil
 		}
 	}
 	opts := common.DeferredInboundOptsFor(p.workspace)
@@ -612,6 +622,12 @@ func (p *Platform) dispatchInbound(ctx context.Context, msg inboundMessage) {
 		event.Uploads = append(event.Uploads, u)
 	}
 	event = enrichInboundActorFromProfile(common.WithMetadata(event, metadata))
+	if msg.eventDelivery != nil {
+		if msg.eventDelivery.ExplicitAgent {
+			event.Envelope.AgentID = msg.eventAgent
+		}
+		event = rtingress.WithEventDelivery(event, *msg.eventDelivery)
+	}
 	// Carry the verified owner through runner active-session resolution. A /new
 	// between admission and materialization must not move buffered uploads.
 	if p.inboundPolicy != nil && acceptedOwner != "" {
@@ -624,6 +640,7 @@ func (p *Platform) dispatchInbound(ctx context.Context, msg inboundMessage) {
 	if err := p.inbox.Push(ctx, event); err != nil {
 		slog.Warn(p.tag()+": inbound queue rejected input", "message_id", msg.messageID, "error", err)
 		common.ReleaseInboundUploads(event)
+		return err
 	} else {
 		p.commitSavedAttachments(savedKey, savedEntry, savedCount, savedOffset)
 		if p.inboundPolicy != nil && text != "" {
@@ -631,6 +648,7 @@ func (p *Platform) dispatchInbound(ctx context.Context, msg inboundMessage) {
 			p.commitDeferred(msg, acceptedOwner)
 		}
 	}
+	return nil
 }
 
 func (p *Platform) inboundMetadata(ctx context.Context, msg inboundMessage) map[string]any {

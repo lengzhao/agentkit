@@ -2,6 +2,8 @@
 
 Feishu/Lark 平台负责事件接收、解析、去重、路由和入站消息组装；owner、租户策略等业务判断由 `deps.inboundPolicy` 插件负责。不新增独立 ForwardGate 接口。
 
+新增按事件类型可选指定 Agent 的 `eventRoutes` 见[最小平台事件投递](platform-event-delivery.zh.md)。原有配置语义保持兼容。
+
 ## 配置
 
 ```yaml

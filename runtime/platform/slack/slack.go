@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/lengzhao/agentkit"
 	"github.com/lengzhao/agentkit/cap/credentials"
@@ -21,6 +22,8 @@ import (
 )
 
 type Config struct {
+	// EventRoutes enables native business-event delivery with an optional strict Agent target.
+	EventRoutes map[string]common.EventRoute `json:"eventRoutes,omitempty"`
 	common.AgentRoutingConfig
 	BotToken       string `json:"botToken"`
 	BotTokenRef    string `json:"botTokenRef"`
@@ -56,6 +59,9 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("platform/slack unknownCardAction must be forward or ignore, got %q", c.UnknownCardAction)
 	}
+	if err := common.ValidateEventRoutes(c.EventRoutes, []string{"message", "app_mention", "assistant_thread_started"}); err != nil {
+		return err
+	}
 	_, err := common.ParseCardSubmissionTTL(c.CardSubmissionTTL)
 	return err
 }
@@ -89,6 +95,9 @@ func (d delivery) inboundRoute(user string) agentkit.SessionRouteInput {
 }
 
 type Platform struct {
+	eventOnce  sync.Once
+	eventWork  *common.KeyedExecutor
+	eventDedup common.MessageDedup
 	common.InstanceIdentity
 	cardSubmissions     common.CardSubmissions
 	interactionHandlers []interaction.Handler
@@ -158,6 +167,7 @@ func New(cfg Config, deps Deps) (agentkit.Platform, error) {
 	common.WarnAllowFromEmpty("slack", cfg.AllowFrom)
 	p := &Platform{
 		cfg: Config{
+			EventRoutes:        cfg.EventRoutes,
 			AgentRoutingConfig: cfg.AgentRoutingConfig,
 			BotToken:           botToken,
 			AppToken:           appToken,
@@ -327,6 +337,15 @@ func (p *Platform) startTypingForSession(sessionID agentkit.SessionID) func() {
 }
 
 func (p *Platform) run(ctx context.Context) {
+	p.eventExecutor().Bind(ctx)
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := p.eventExecutor().Stop(stopCtx); err != nil {
+			slog.Warn("slack: event workers did not stop", "error", err)
+		}
+	}()
+
 	client := p.client
 	if auth, err := client.AuthTestContext(ctx); err != nil {
 		slog.Warn("slack: auth test failed, bot mention filtering disabled", "error", err)
@@ -368,6 +387,10 @@ func (p *Platform) handleEvent(ctx context.Context, evt socketmode.Event) {
 			attrs = append(attrs, "connection_count", data.ConnectionCount)
 		}
 		slog.Info("slack: socket mode connected", attrs...)
+	case socketmode.EventTypeErrorBadMessage:
+		if bad, ok := evt.Data.(*socketmode.ErrorBadMessage); ok {
+			p.routeUnknownBusinessEvent(bad)
+		}
 	case socketmode.EventTypeInteractive:
 		p.handleInteractive(evt)
 	case socketmode.EventTypeSlashCommand:
@@ -404,11 +427,25 @@ func (p *Platform) handleEvent(ctx context.Context, evt socketmode.Event) {
 		if !ok {
 			return
 		}
-		if evt.Request != nil {
-			p.socket.Ack(*evt.Request)
-		}
 		if data.Type != slackevents.CallbackEvent {
+			if evt.Request != nil && p.socket != nil {
+				p.socket.Ack(*evt.Request)
+			}
 			return
+		}
+		if evt.Request != nil && len(p.cfg.EventRoutes) > 0 {
+			handled, err := p.routeBusinessEvent(evt.Request.Payload)
+			if handled || err != nil {
+				if err != nil {
+					slog.Warn("slack: business event rejected", "error", err)
+				} else if p.socket != nil {
+					p.socket.Ack(*evt.Request)
+				}
+				return
+			}
+		}
+		if evt.Request != nil && p.socket != nil {
+			p.socket.Ack(*evt.Request)
 		}
 		switch ev := data.InnerEvent.Data.(type) {
 		case *slackevents.AppMentionEvent:

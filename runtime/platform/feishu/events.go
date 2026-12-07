@@ -79,6 +79,9 @@ func (p *Platform) customEventRoutes() map[string]*customEventRoute {
 			r.handlers = append(r.handlers, h)
 		}
 	}
+	for eventType := range p.cfg.EventRoutes {
+		routeFor(eventType).toAgent = true
+	}
 	for eventType := range p.forwardToAgent {
 		routeFor(eventType).toAgent = true
 	}
@@ -123,7 +126,12 @@ func (p *Platform) dispatchCustomEvent(eventType string, route *customEventRoute
 			}
 			if plan.Agent == ingress.Submit {
 				tasks.Add(1)
-				go func() { defer tasks.Done(); p.forwardEventToAgent(ctx, evt) }()
+				go func() {
+					defer tasks.Done()
+					if err := p.forwardEventToAgent(ctx, evt); err != nil {
+						slog.Warn(p.tag()+": event delivery failed", "event_id", evt.EventID, "error", err)
+					}
+				}()
 			}
 			tasks.Wait()
 		})
@@ -251,7 +259,11 @@ func forwardEventSessionKey(platformTag string, evt customEvent) string {
 // forwardEventToAgent 把事件直转 agent：每条事件使用独立 session。
 // DM 话题模式下先创建根消息，并使用常规话题 session key 以支持用户续接。
 // 回复按事件上下文路由——带 chat_id 回群、仅 user_id 时回 p2p（open_id）、都无则无回复目标。
-func (p *Platform) forwardEventToAgent(ctx context.Context, evt customEvent) {
+func (p *Platform) forwardEventToAgent(ctx context.Context, evt customEvent) error {
+	rule, newRoute := p.cfg.EventRoutes[evt.Type]
+	if newRoute && evt.ChatID == "" && evt.UserID == "" {
+		return fmt.Errorf("event %s has no known delivery route", evt.Type)
+	}
 	chatID := evt.ChatID
 	chatType := ""
 	switch {
@@ -278,12 +290,14 @@ func (p *Platform) forwardEventToAgent(ctx context.Context, evt customEvent) {
 	slog.Info(p.tag()+": forwarding custom event to agent",
 		"event_type", evt.Type, "event_id", evt.EventID, "session_key", sessionKey)
 
-	p.dispatchInbound(ctx, inboundMessage{
-		sessionID: agentkit.SessionID(sessionKey),
-		userID:    evt.UserID,
-		content:   content,
-		rctx:      rc,
-	})
+	msg := inboundMessage{
+		sessionID: agentkit.SessionID(sessionKey), userID: evt.UserID, content: content, rctx: rc,
+	}
+	if newRoute {
+		msg.eventAgent = agentkit.AgentID(strings.TrimSpace(string(rule.AgentID)))
+		msg.eventDelivery = &ingress.EventDelivery{Type: evt.Type, ID: evt.EventID, ExplicitAgent: msg.eventAgent != ""}
+	}
+	return p.dispatchInbound(ctx, msg)
 }
 
 func prettyEventJSON(raw json.RawMessage) string {
