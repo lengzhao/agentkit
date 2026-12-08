@@ -37,7 +37,7 @@ platform.default:
 
 ## DM 事件话题
 
-未开启 `dmThreadMode` 时，保持独立事件 session（`<platform>:evt:<event_id>[:u:<open_id>]`）。带 chat_id 的事件及无回复目标的事件保持原路由。
+未开启 `dmThreadMode` 时，保持独立事件 session（`<platform>:evt-<hex(event_id)>[:u:<open_id>]`）。事件 ID 编码为不含分隔符的 channel 标识，保证 channel/thread/user scope 都保留事件隔离。带 chat_id 的事件及无回复目标的事件保持原回复路由。旧 `evt:` 键可能已混合多次事件的历史，不自动迁入新会话；依赖旧键的绑定需重新设置。
 
 开启后，仅用户身份的事件会先给该用户发送一张收件卡片作为话题根消息，再以实际 chat_id 和根消息 ID 构建普通 DM 话题 session。收件卡片标题保留事件类型，正文展示已有的发生时间、事件 ID 和常见资源标识（如会议 ID、妙记 token），不额外查询资源详情。宿主应关闭额外的独立收件通知，避免重复提示。后续回复使用该话题，用户可在话题中继续交流。创建失败时记录日志并回退原事件 session。
 

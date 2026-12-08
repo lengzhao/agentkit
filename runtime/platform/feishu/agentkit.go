@@ -502,6 +502,9 @@ func (p *Platform) run(ctx context.Context) error {
 }
 
 func (p *Platform) stopRuntime() {
+	if p.inbox != nil {
+		p.inbox.Close()
+	}
 	ingressStopCtx, stopIngress := context.WithTimeout(context.Background(), 10*time.Second)
 	if err := p.ingressExecutor().Stop(ingressStopCtx); err != nil {
 		slog.Warn(p.tag()+": ingress shutdown did not finish", "error", err)
