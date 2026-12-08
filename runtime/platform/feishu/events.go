@@ -253,7 +253,9 @@ func forwardEventSessionKey(platformTag string, evt customEvent) string {
 		sum := sha256.Sum256(evt.Raw)
 		id = hex.EncodeToString(sum[:8])
 	}
-	return string(rctx.BuildDeliverySessionID(platformTag, "evt:"+id, "", evt.UserID))
+	// Channel IDs cannot contain ':' because delivery scope parsing treats it
+	// as a separator. Encode the entire event ID so scopes retain its identity.
+	return string(rctx.BuildDeliverySessionID(platformTag, "evt-"+hex.EncodeToString([]byte(id)), "", evt.UserID))
 }
 
 // forwardEventToAgent 把事件直转 agent：每条事件使用独立 session。
