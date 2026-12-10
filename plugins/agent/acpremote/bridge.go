@@ -205,18 +205,24 @@ func (b *bridge) waitSubprocess(proc *subprocess) {
 // does not exist yet fails the subprocess (chdir) and session/new instead of
 // just starting in a fresh directory.
 func (b *bridge) resolveCwd(ctx context.Context) (string, error) {
+	return resolveACPCwd(ctx, b.workspace, b.cfg)
+}
+
+// resolveACPCwd is shared by ACP subprocesses and login commands so both run
+// in the same directory.
+func resolveACPCwd(ctx context.Context, ws workspace.Service, cfg Config) (string, error) {
 	if cwd := workspace.WorkingDirectory(ctx); cwd != "" {
 		return cwd, nil
 	}
-	rel := b.cfg.Cwd
+	rel := cfg.Cwd
 	if rel == "" {
-		workDir, _ := workspace.WorkLayout(b.workspace)
+		workDir, _ := workspace.WorkLayout(ws)
 		if workDir == "" {
 			workDir = "work"
 		}
 		rel = workDir
 	}
-	cwd, err := b.workspace.Resolve(ctx, rel)
+	cwd, err := ws.Resolve(ctx, rel)
 	if err != nil {
 		return "", err
 	}

@@ -305,7 +305,7 @@ agent.claude.default:
     sessionEvents: session.events
     telemetry: telemetry.toolkit
 
-# 通过 ACP 调用 codex-acp（OpenAI Codex CLI 无官方 ACP，用 agentclientprotocol 组织维护的适配器）。授权用 /sh codex login，或注入 CODEX_API_KEY / OPENAI_API_KEY（见 docs/plugin-catalog.zh.md §3.2）。
+# 通过 ACP 调用 codex-acp（OpenAI Codex CLI 无官方 ACP，用 agentclientprotocol 组织维护的适配器）。授权用 /acp-codex-login 远程登录（设备码，在自己的设备上完成；未启用沙箱时仅 commands.admins 中的管理员可执行），或注入 CODEX_API_KEY / OPENAI_API_KEY（见 docs/plugin-catalog.zh.md §3.2）。
 agent.codex.default:
   use: agent/acp-remote
   config:
@@ -316,7 +316,8 @@ agent.codex.default:
       - "@agentclientprotocol/codex-acp"
     cwd: work
     releaseSubprocessAfterTurn: true
-    authHint: "Codex ACP 连接失败。请确认已安装 codex CLI 并执行 /sh codex login 完成授权后重试（或配置 CODEX_API_KEY / OPENAI_API_KEY）。"
+    authHint: "Codex ACP 认证失败。可执行 /acp-codex-login 远程登录，或配置 CODEX_API_KEY / OPENAI_API_KEY。"
+    loginCommand: [npx, -y, "@openai/codex", login, --device-auth]
     env:
       CODEX_API_KEY: ${var:CODEX_API_KEY:-}
       OPENAI_API_KEY: ${var:OPENAI_API_KEY:-}

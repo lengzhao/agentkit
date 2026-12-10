@@ -8,6 +8,7 @@ import (
 	"os/exec"
 
 	acp "github.com/coder/acp-go-sdk"
+	capsandbox "github.com/lengzhao/agentkit/cap/sandbox"
 	"github.com/lengzhao/agentkit/runtime/rctx"
 )
 
@@ -17,6 +18,23 @@ func commandEnv(extra map[string]string) []string {
 		env = append(env, k+"="+v)
 	}
 	return env
+}
+
+// buildACPCmd wraps argv with the tenant sandbox view (the tenant identity
+// comes from ctx; a disabled sandbox passes argv through) and applies the
+// shared directory, process group and environment. ACP subprocesses and login
+// commands both use it, so a login writes credentials where the agent reads them.
+func buildACPCmd(ctx, processCtx context.Context, sb capsandbox.Service, cwd string, argv []string, env map[string]string) (*exec.Cmd, error) {
+	argv, err := sb.WrapArgv(ctx, cwd, argv)
+	if err != nil {
+		return nil, fmt.Errorf("acp sandbox wrap: %w", err)
+	}
+	cmd := exec.CommandContext(processCtx, argv[0], argv[1:]...)
+	cmd.Dir = cwd
+	configureCmdProcessGroup(cmd)
+	configureCmdGroupCancel(cmd)
+	cmd.Env = commandEnv(env)
+	return cmd, nil
 }
 
 // connLocalState is owned exclusively by connLoop (no mutex).
@@ -217,22 +235,14 @@ func (b *bridge) connectSubprocess(ctx context.Context, st *connLocalState) (*su
 		terminateAndWaitSubprocess(old, cancel)
 	}
 
-	argv := b.cfg.Command
-	// Wrap the ACP subprocess with the tenant sandbox view (e.g. bwrap
-	// mount-namespace isolation); the tenant identity comes from ctx. A
-	// disabled sandbox passes argv through unchanged.
-	argv, err = b.sandbox.WrapArgv(ctx, cwd, argv)
-	if err != nil {
-		return nil, fmt.Errorf("acp sandbox wrap: %w", err)
-	}
 	processCtx, _ := ctx.Value(subprocessContextKey{}).(context.Context)
 	if processCtx == nil {
 		processCtx = ctx
 	}
-	cmd := exec.CommandContext(processCtx, argv[0], argv[1:]...)
-	cmd.Dir = cwd
-	configureCmdProcessGroup(cmd)
-	cmd.Env = commandEnv(b.cfg.Env)
+	cmd, err := buildACPCmd(ctx, processCtx, b.sandbox, cwd, b.cfg.Command, b.cfg.Env)
+	if err != nil {
+		return nil, err
+	}
 	cmd.Stderr = os.Stderr
 
 	stdin, err := cmd.StdinPipe()

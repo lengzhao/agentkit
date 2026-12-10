@@ -302,7 +302,7 @@ agent.claude.default:
 - **自定义网关 / 代理**：`ANTHROPIC_BASE_URL` 指向兼容 Anthropic Messages API 的 base URL
 - 通过 `/agent use claude` 或 chat-api `agent_id=claude` 切换；主 agent 也可 `delegate` 到 `claude`
 
-**Codex CLI（`codex-acp`）**：Codex CLI 没有官方内置 ACP（[openai/codex#30052](https://github.com/openai/codex/issues/30052) 仍 open），通过 `npx @agentclientprotocol/codex-acp` 启动 ACP 子进程（agentclientprotocol 组织维护的适配器，包内自带兼容版本的 `@openai/codex` 依赖，可用 `CODEX_PATH` 指定其他 codex 二进制）。适配器在 initialize 时声明 ACP auth methods：ChatGPT 登录（远程环境设 `NO_BROWSER=1` 隐藏）或 API key（`CODEX_API_KEY` 优先于 `OPENAI_API_KEY`）；L0 不设 `authMethod`，凭证由 env 注入，用户也可自行 `codex login`（写 `~/.codex/auth.json`）：
+**Codex CLI（`codex-acp`）**：Codex CLI 没有官方内置 ACP（[openai/codex#30052](https://github.com/openai/codex/issues/30052) 仍 open），通过 `npx @agentclientprotocol/codex-acp` 启动 ACP 子进程（agentclientprotocol 组织维护的适配器，包内自带兼容版本的 `@openai/codex` 依赖，可用 `CODEX_PATH` 指定其他 codex 二进制）。适配器在 initialize 时声明 ACP auth methods：ChatGPT 登录（远程环境设 `NO_BROWSER=1` 隐藏）或 API key（`CODEX_API_KEY` 优先于 `OPENAI_API_KEY`）；L0 不设 `authMethod`，凭证由 env 注入，或用 `/acp-codex-login` 远程登录：
 
 ```yaml
 agent.codex.default:
@@ -312,7 +312,8 @@ agent.codex.default:
     command: [npx, -y, "@agentclientprotocol/codex-acp"]
     cwd: work
     releaseSubprocessAfterTurn: true
-    authHint: "Codex ACP 连接失败。请确认已安装 codex CLI 并执行 /sh codex login 完成授权后重试（或配置 CODEX_API_KEY / OPENAI_API_KEY）。"
+    authHint: "Codex ACP 认证失败。可执行 /acp-codex-login 远程登录，或配置 CODEX_API_KEY / OPENAI_API_KEY。"
+    loginCommand: [npx, -y, "@openai/codex", login, --device-auth]
     env:
       CODEX_API_KEY: ${var:CODEX_API_KEY:-}
       OPENAI_API_KEY: ${var:OPENAI_API_KEY:-}
@@ -323,6 +324,9 @@ agent.codex.default:
 ```
 
 - 通过 `/agent use codex` 或 chat-api `agent_id=codex` 切换；主 agent 也可 `delegate` 到 `codex`
+- **远程登录（`loginCommand`）**：配置后实例贡献 `/acp-<id>-login`。它在与 ACP 子进程相同的 env、沙箱和工作目录中后台运行登录命令，把输出（设备码链接与一次性码）返回给用户，用户在自己的设备上完成授权；`/acp-<id>-login status` 查看进度，重复执行会终止旧的登录重新开始，15 分钟超时。登录完成后直接继续对话。
+  - 登录态位置：默认 `$HOME/.codex`。未启用沙箱时是 agentkit 进程用户的家目录，全体共用一份；启用沙箱（默认 `homeRef: "."`）时 `$HOME` 为租户根，每租户一份，`homeRef: host` 则全局一份。也可在 `env` 中设置 `CODEX_HOME`（按 ACP 运行环境内的路径，目录需预先存在）。
+  - 租户隔离只由沙箱保证，多租户部署必须启用沙箱。未启用沙箱时凭据全体用户共用，`/acp-codex-login`（含 `status`，其中有一次性码）仅 `commands.config.admins` 中的管理员可执行，未配置管理员则无人可执行；启用沙箱后每个租户可各自登录。
 
 
 **原生命令**：ACP 子进程的原生斜杠命令（如 `/fast`）与 AgentKit slash 是两套东西——在与该 agent 对话时直接输入即可（ACP 规范里经 `session/prompt` 发送，与直接对话等价）。`session/set_config_option` 控制面当前不暴露，远端 agent 的 model/mode 在启动配置里确定。

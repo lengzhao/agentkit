@@ -137,3 +137,26 @@ func TestRunTurnAuthGuidanceAtBothStages(t *testing.T) {
 		})
 	}
 }
+
+func TestAuthHintMentionsLoginCommand(t *testing.T) {
+	err := acp.NewAuthRequired(nil)
+	rt := &Runtime{cfg: Config{ID: "codex", Command: []string{"x"}, LoginCommand: []string{"codex", "login"}}}
+	if hint := rt.authHintForError(err); !strings.Contains(hint, "/acp-codex-login") {
+		t.Fatalf("hint = %q", hint)
+	}
+	rt = &Runtime{cfg: Config{ID: "codex", Command: []string{"x"}, AuthHint: "custom", LoginCommand: []string{"codex", "login"}}}
+	if hint := rt.authHintForError(err); !strings.Contains(hint, "custom") || !strings.Contains(hint, "/acp-codex-login") {
+		t.Fatalf("hint = %q", hint)
+	}
+	rt = &Runtime{cfg: Config{ID: "codex", Command: []string{"x"}}}
+	if hint := rt.authHintForError(err); strings.Contains(hint, "-login") {
+		t.Fatalf("hint = %q", hint)
+	}
+}
+
+func TestAuthHintDoesNotRepeatLoginCommand(t *testing.T) {
+	rt := &Runtime{cfg: Config{ID: "codex", Command: []string{"x"}, AuthHint: "可执行 /acp-codex-login 远程登录", LoginCommand: []string{"codex", "login"}}}
+	if hint := rt.authHintForError(acp.NewAuthRequired(nil)); strings.Count(hint, "/acp-codex-login") != 1 {
+		t.Fatalf("hint = %q", hint)
+	}
+}

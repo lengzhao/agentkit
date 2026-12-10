@@ -14,7 +14,13 @@ import (
 	"github.com/lengzhao/agentkit/runtime/session/sessctx"
 )
 
-func (a *Runtime) Commands() []agentkit.Command { return []agentkit.Command{acpCommand{runtime: a}} }
+func (a *Runtime) Commands() []agentkit.Command {
+	cmds := []agentkit.Command{acpCommand{runtime: a}}
+	if len(a.cfg.LoginCommand) > 0 {
+		cmds = append(cmds, loginCommand{runtime: a})
+	}
+	return cmds
+}
 
 type acpCommand struct{ runtime *Runtime }
 
