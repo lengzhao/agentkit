@@ -18,6 +18,21 @@
 #   4. go run ./cmd/agent -config presets/taskloom.yaml
 # 模型默认用 L0 的 deepseek-v4-flash（DEEPSEEK_API_KEY），可在自己的 overlay 覆盖
 # agent.taskloom.config.model 与 llm.*。
+#
+# 人工查看/留言（/task 命令，由 platform/taskloom 提供）：
+#   本平台没有人工输入入口，需要用 platform/multiplex 并上 CLI 或飞书等平台，例如 overlay：
+#     platform.default:
+#       use: platform/multiplex
+#       config: {}
+#       deps: {platforms: [platform.taskloom, platform.cli]}
+#     platform.taskloom:
+#       use: platform/taskloom
+#       config: {baseUrl: ..., authorizationEnv: TASKLOOM_AUTHORIZATION}
+#   （完整示例见 integration/testdata/taskloom-commands.yaml）
+#   /task [list [all] [关键词…]]   该 Agent 的任务（* 表示等它处理）；all 为它可读的全部任务
+#   /task show <task_id>           任务目标、状态、待回答问题、子任务与最近 10 条动态
+#   /task post <task_id> <内容>    以 Agent 身份在时间线留言，正文末尾注明操作人；不会唤醒 Agent
+#   命令使用 Agent 自己的凭据。共享聊天里请配置 commands.default.config.admins 与 adminOnly: [task]。
 
 runner.default:
   config:

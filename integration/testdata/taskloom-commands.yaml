@@ -1,0 +1,16 @@
+# Overlay on presets/taskloom.yaml: keep the Taskloom executor and add the
+# terminal, so an operator can type /task list|show|post next to it.
+platform.default:
+  use: platform/multiplex
+  config: {}
+  deps:
+    platforms:
+      - platform.taskloom
+      - platform.cli
+
+platform.taskloom:
+  use: platform/taskloom
+  config:
+    baseUrl: ${var:TASKLOOM_API_URL:-http://127.0.0.1:8899/v1}
+    authorizationEnv: TASKLOOM_AUTHORIZATION
+    pollSeconds: 3
