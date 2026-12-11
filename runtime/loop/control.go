@@ -2,7 +2,6 @@ package loop
 
 import (
 	"context"
-	"errors"
 	"sync"
 
 	"github.com/lengzhao/agentkit"
@@ -248,12 +247,21 @@ func (c *Control) CancelRoot(rootTurnID, reason string) bool {
 	return found
 }
 
+// cancelCause keeps the caller's reason as the context cause while still
+// matching context.Canceled, so errors surfaced through the step context
+// (e.g. an aborted HTTP request) are classified as a cancelled turn, not a failure.
 func cancelCause(reason string) error {
 	if reason == "" {
 		return context.Canceled
 	}
-	return errors.New(reason)
+	return cancelReasonError(reason)
 }
+
+type cancelReasonError string
+
+func (e cancelReasonError) Error() string { return string(e) }
+
+func (e cancelReasonError) Unwrap() error { return context.Canceled }
 
 func (c *Control) PopCancelReason() string {
 	var reason string
