@@ -116,6 +116,27 @@ func TestControlCancelCancelsStepContext(t *testing.T) {
 	}
 }
 
+// A reasoned cancel must still match context.Canceled through the cause, or
+// downstream errors (an aborted model request) are reported as failed turns.
+func TestControlCancelCauseMatchesContextCanceled(t *testing.T) {
+	t.Parallel()
+
+	ctrl := loop.NewControl()
+	stepCtx, endStep := ctrl.BeginStep(context.Background())
+	defer endStep()
+	if err := ctrl.Cancel(context.Background(), "aborted"); err != nil {
+		t.Fatal(err)
+	}
+	<-stepCtx.Done()
+	cause := context.Cause(stepCtx)
+	if !errors.Is(cause, context.Canceled) {
+		t.Fatalf("cause %v does not match context.Canceled", cause)
+	}
+	if cause.Error() != "aborted" {
+		t.Fatalf("cause message = %q, want reason preserved", cause.Error())
+	}
+}
+
 func TestControlCancelIsIdempotent(t *testing.T) {
 	t.Parallel()
 
