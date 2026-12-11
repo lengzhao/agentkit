@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/lengzhao/agentkit"
 	"github.com/lengzhao/agentkit/runtime/rctx"
@@ -39,21 +40,20 @@ func (taskCommand) Description() string {
 // SanitizeArgsForLog keeps a posted message body out of command logs.
 func (taskCommand) SanitizeArgsForLog(args string) string {
 	f := strings.Fields(args)
-	if len(f) > 2 && f[0] == "post" {
-		return "post " + f[1] + " <redacted>"
+	if len(f) > 2 && (f[0] == "post" || f[0] == "say") {
+		return f[0] + " " + f[1] + " <redacted>"
 	}
 	return args
 }
 
 func (c taskCommand) CommandExec(ctx context.Context, args string) (string, error) {
 	args = strings.TrimSpace(args)
-	verb, rest, _ := strings.Cut(args, " ")
-	rest = strings.TrimSpace(rest)
+	verb, rest := cutSpace(args)
 	switch verb {
 	case "", "list", "ls":
 		mine := true
-		if w, tail, _ := strings.Cut(rest, " "); w == "all" {
-			mine, rest = false, strings.TrimSpace(tail)
+		if w, tail := cutSpace(rest); w == "all" {
+			mine, rest = false, tail
 		}
 		return c.list(ctx, mine, rest)
 	case "show", "get":
@@ -62,8 +62,7 @@ func (c taskCommand) CommandExec(ctx context.Context, args string) (string, erro
 		}
 		return c.show(ctx, rest)
 	case "post", "say":
-		id, body, _ := strings.Cut(rest, " ")
-		body = strings.TrimSpace(body)
+		id, body := cutSpace(rest)
 		if id == "" || body == "" {
 			return "", errors.New("usage: /task post <task_id> <内容>")
 		}
@@ -71,6 +70,17 @@ func (c taskCommand) CommandExec(ctx context.Context, args string) (string, erro
 	default:
 		return "", errors.New(taskUsage)
 	}
+}
+
+// cutSpace splits s at its first whitespace rune (space, tab or newline: chat
+// clients often put the body on the next line) and trims the remainder.
+func cutSpace(s string) (head, tail string) {
+	s = strings.TrimSpace(s)
+	i := strings.IndexFunc(s, unicode.IsSpace)
+	if i < 0 {
+		return s, ""
+	}
+	return s[:i], strings.TrimSpace(s[i:])
 }
 
 func (c taskCommand) list(ctx context.Context, mine bool, query string) (string, error) {

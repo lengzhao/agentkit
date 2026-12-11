@@ -139,6 +139,29 @@ func TestTaskCommandPostWritesAsAgentWithOperator(t *testing.T) {
 	}
 }
 
+// Chat clients often put the body on the line after the task id.
+func TestTaskCommandPostBodyOnNextLine(t *testing.T) {
+	api, reqs := commandServer(t, 0)
+	ctx := rctx.ApplyEnvelopeToContext(context.Background(), agentkit.TurnEnvelope{Actor: agentkit.ActorRef{UserID: "u1"}})
+	for _, args := range []string{"post T1\n请先用模板 A", "say T1\t请先用模板 A"} {
+		if _, err := runTask(t, api, ctx, args); err != nil {
+			t.Fatalf("%q: %v", args, err)
+		}
+	}
+	for i, r := range *reqs {
+		if r.uri != "/v1/tasks/T1/commits" {
+			t.Fatalf("request %d uri = %s, want task T1", i, r.uri)
+		}
+		var body map[string]string
+		if err := json.Unmarshal([]byte(r.body), &body); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(body["Body"], "请先用模板 A") {
+			t.Fatalf("request %d body = %q", i, body["Body"])
+		}
+	}
+}
+
 func TestTaskCommandErrorsAndLogRedaction(t *testing.T) {
 	api, _ := commandServer(t, http.StatusConflict)
 	if _, err := runTask(t, api, context.Background(), "post T1 hi"); err == nil || !strings.Contains(err.Error(), "conflict") {
@@ -151,7 +174,14 @@ func TestTaskCommandErrorsAndLogRedaction(t *testing.T) {
 	if _, err := runTask(t, api, context.Background(), "nope"); err == nil || !strings.Contains(err.Error(), "usage") {
 		t.Fatalf("unknown verb err = %v", err)
 	}
-	if got := (taskCommand{}).SanitizeArgsForLog("post T1 secret text"); got != "post T1 <redacted>" {
-		t.Fatalf("sanitized = %q", got)
+	for args, want := range map[string]string{
+		"post T1 secret text":  "post T1 <redacted>",
+		"say T1 secret text":   "say T1 <redacted>",
+		"post T1\nsecret text": "post T1 <redacted>",
+		"show T1":              "show T1",
+	} {
+		if got := (taskCommand{}).SanitizeArgsForLog(args); got != want {
+			t.Fatalf("sanitized %q = %q, want %q", args, got, want)
+		}
 	}
 }
