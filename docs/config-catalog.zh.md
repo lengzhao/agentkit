@@ -51,6 +51,7 @@
 | `clientName` | `string` | `agentkit` | ClientName is sent in initialize; defaults to "agentkit". |
 | `clientVersion` | `string` | `0.1.0` | ClientVersion is sent in initialize; defaults to "0.1.0". |
 | `authHint` | `string` | — | AuthHint overrides the user-facing guidance when ACP requires authentication, during connection, session creation, or a prompt. Secret values are never included. |
+| `loginCommand` | `[]string` | — | LoginCommand, when set, contributes /acp-<id>-login: it runs this CLI login command (e.g. codex login --device-auth) in the same environment and sandbox as the ACP subprocess and returns its output (the link and one-time code) so the user can finish signing in on their own device. |
 | `pool` | `acpremote.PoolConfig` | — | Pool chooses the connection-lifetime policy. Defaults to ttl: connections stay warm (a cold CLI start costs seconds) but idle ones are reclaimed and the cache is capped. Hosts that mint a new session id per turn - a stateless scheduler - should set strategy none so nothing is cached at all. |
 
 | deps 字段 | 类型 | 说明 |

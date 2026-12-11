@@ -132,3 +132,23 @@ func TestNewNilSandboxDefaultsDisabled(t *testing.T) {
 		t.Fatalf("Disabled sandbox must pass argv through, got %v", out)
 	}
 }
+
+func TestBuildACPCmdWrapsArgvAndEnv(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	rec := &agenttest.RecordingSandbox{WrappedArgv: []string{"/wrapped", "x"}}
+	ctx := context.Background()
+	cmd, err := buildACPCmd(ctx, ctx, rec, dir, []string{"/bin/a", "-f"}, map[string]string{"CODEX_HOME": "/h"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmd.Args[0] != "/wrapped" || cmd.Dir != dir {
+		t.Fatalf("args=%v dir=%q", cmd.Args, cmd.Dir)
+	}
+	if !slices.Contains(cmd.Env, "CODEX_HOME=/h") {
+		t.Fatal("env missing CODEX_HOME")
+	}
+	if len(rec.Calls) != 1 || !slices.Equal(rec.Calls[0].Inner, []string{"/bin/a", "-f"}) || rec.Calls[0].Cwd != dir {
+		t.Fatalf("wrap calls = %+v", rec.Calls)
+	}
+}

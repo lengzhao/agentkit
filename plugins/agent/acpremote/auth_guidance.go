@@ -51,6 +51,9 @@ func (a *Runtime) authHintForError(err error) string {
 	if hint == "" {
 		hint = "Agent 认证失败，当前请求没有获得可用凭据。请先在同一系统用户的终端确认对应 CLI 已登录，或配置该 Agent 支持的凭据。\n如果凭据写在 shell 启动文件（如 ~/.zshrc），请确认文件及父目录可读，并使用 export 导出变量；修改后重启启动该 Agent 的后台服务，再重试。终端可用但后台失败时，应检查二者的用户身份、HOME 和环境变量是否一致。"
 	}
+	if name := "/" + loginCommandName(a.cfg.ID); len(a.cfg.LoginCommand) > 0 && !strings.Contains(hint, name) {
+		hint += "\n可执行 " + name + " 远程登录。"
+	}
 	keys := authEnvironmentKeys(a.cfg)
 	if len(keys) > 0 {
 		states := make([]string, 0, len(keys))

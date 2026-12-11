@@ -49,6 +49,11 @@ type Config struct {
 	// AuthHint overrides the user-facing guidance when ACP requires authentication,
 	// during connection, session creation, or a prompt. Secret values are never included.
 	AuthHint string `json:"authHint,omitempty"`
+	// LoginCommand, when set, contributes /acp-<id>-login: it runs this CLI
+	// login command (e.g. codex login --device-auth) in the same environment
+	// and sandbox as the ACP subprocess and returns its output (the link and
+	// one-time code) so the user can finish signing in on their own device.
+	LoginCommand []string `json:"loginCommand,omitempty"`
 	// Pool chooses the connection-lifetime policy. Defaults to ttl: connections
 	// stay warm (a cold CLI start costs seconds) but idle ones are reclaimed and
 	// the cache is capped. Hosts that mint a new session id per turn - a
@@ -91,6 +96,7 @@ type Runtime struct {
 	configBridgeMu requestMutex
 	processCtx     context.Context
 	processCancel  context.CancelFunc
+	logins         *loginManager
 }
 
 func init() {
@@ -163,6 +169,7 @@ func New(cfg Config, deps Deps) (agentkit.Agent, error) {
 		pool:           pool,
 		processCtx:     processCtx,
 		processCancel:  processCancel,
+		logins:         newLoginManager(),
 	}, nil
 }
 
@@ -172,6 +179,9 @@ func (a *Runtime) ShutdownHooks() []func() {
 	return []func(){func() {
 		if a.processCancel != nil {
 			a.processCancel()
+		}
+		if a.logins != nil {
+			a.logins.Close()
 		}
 		if a.pool != nil {
 			a.pool.Close()

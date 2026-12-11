@@ -1,0 +1,383 @@
+package acpremote
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/lengzhao/agentkit"
+	capsandbox "github.com/lengzhao/agentkit/cap/sandbox"
+	rtworkspace "github.com/lengzhao/agentkit/runtime/workspace"
+	"github.com/lengzhao/agentkit/testing/agenttest"
+)
+
+// loginScript writes a /bin/sh script standing in for a CLI login command.
+func loginScript(t *testing.T, body string) *exec.Cmd {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "login.sh")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("/bin/sh", path)
+	configureCmdProcessGroup(cmd)
+	return cmd
+}
+
+func testLoginManager(t *testing.T) *loginManager {
+	t.Helper()
+	m := newLoginManager()
+	m.promptWait = 5 * time.Second
+	t.Cleanup(m.Close)
+	return m
+}
+
+func waitLoginStatus(t *testing.T, m *loginManager, key, want string) string {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		status, _ := m.Status(key)
+		if strings.Contains(status, want) {
+			return status
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("status %q does not contain %q", status, want)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestLoginStartReturnsOnURL(t *testing.T) {
+	t.Parallel()
+	m := testLoginManager(t)
+	start := time.Now()
+	out, err := m.Start(context.Background(), "k", loginScript(t, "echo 'Open https://auth.openai.com/codex/device'; echo 'code ABCD-EFGHI'; sleep 30"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("Start took %v", time.Since(start))
+	}
+	if !strings.Contains(out, "https://auth.openai.com/codex/device") {
+		t.Fatalf("output = %q", out)
+	}
+	if status, ok := m.Status("k"); !ok || !strings.Contains(status, "运行中") {
+		t.Fatalf("status = %q, %v", status, ok)
+	}
+}
+
+func TestLoginStartURLSplitAcrossWrites(t *testing.T) {
+	t.Parallel()
+	m := testLoginManager(t)
+	out, err := m.Start(context.Background(), "k", loginScript(t, "printf 'https://auth.op'; sleep 0.2; printf 'enai.com/x\\n'; sleep 30"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "https://auth.openai.com/x") {
+		t.Fatalf("output = %q", out)
+	}
+}
+
+func TestLoginStartReturnsAfterPromptWait(t *testing.T) {
+	t.Parallel()
+	m := testLoginManager(t)
+	m.promptWait = time.Second
+	start := time.Now()
+	out, err := m.Start(context.Background(), "k", loginScript(t, "echo waiting; sleep 30"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Under load the echo may land after promptWait; only the return time is
+	// asserted here, the output is still collected for status.
+	if elapsed := time.Since(start); elapsed < m.promptWait || elapsed > 3*time.Second {
+		t.Fatalf("returned after %v (output %q)", elapsed, out)
+	}
+	waitLoginStatus(t, m, "k", "waiting")
+}
+
+func TestLoginStartProcessExits(t *testing.T) {
+	t.Parallel()
+	m := testLoginManager(t)
+	out, err := m.Start(context.Background(), "k", loginScript(t, "echo bad; exit 3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "bad") {
+		t.Fatalf("output = %q", out)
+	}
+	waitLoginStatus(t, m, "k", "退出码 3")
+}
+
+func TestLoginStartStripsANSI(t *testing.T) {
+	t.Parallel()
+	m := testLoginManager(t)
+	out, err := m.Start(context.Background(), "k", loginScript(t, `printf '\033[94mhttps://auth.openai.com/y\033[0m\n'; sleep 30`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "https://auth.openai.com/y") || strings.Contains(out, "\x1b") {
+		t.Fatalf("output = %q", out)
+	}
+}
+
+func TestLoginRestartKillsPrevious(t *testing.T) {
+	t.Parallel()
+	m := testLoginManager(t)
+	m.promptWait = 100 * time.Millisecond
+	first := loginScript(t, "echo one; sleep 30")
+	if _, err := m.Start(context.Background(), "k", first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Start(context.Background(), "k", loginScript(t, "echo two; sleep 30")); err != nil {
+		t.Fatal(err)
+	}
+	if first.ProcessState == nil {
+		t.Fatal("previous login process still running")
+	}
+}
+
+func TestLoginKeysIsolated(t *testing.T) {
+	t.Parallel()
+	m := testLoginManager(t)
+	m.promptWait = 100 * time.Millisecond
+	for _, key := range []string{"a", "b"} {
+		if _, err := m.Start(context.Background(), key, loginScript(t, "echo "+key+"; sleep 30")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, key := range []string{"a", "b"} {
+		if status, _ := m.Status(key); !strings.Contains(status, "运行中") {
+			t.Fatalf("%s status = %q", key, status)
+		}
+	}
+}
+
+func TestLoginOutputCapped(t *testing.T) {
+	t.Parallel()
+	m := testLoginManager(t)
+	m.promptWait = 500 * time.Millisecond
+	out, err := m.Start(context.Background(), "k", loginScript(t, "i=0; while [ $i -lt 2000 ]; do printf '%0100d\\n' 0; i=$((i+1)); done; sleep 30"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) > loginOutputCap {
+		t.Fatalf("returned %d bytes", len(out))
+	}
+	m.mu.Lock()
+	n := m.logins["k"].out.Len()
+	m.mu.Unlock()
+	if n > loginOutputCap {
+		t.Fatalf("buffered %d bytes", n)
+	}
+}
+
+func TestLoginTimeoutKills(t *testing.T) {
+	t.Parallel()
+	m := testLoginManager(t)
+	m.timeout = 300 * time.Millisecond
+	m.promptWait = 100 * time.Millisecond
+	if _, err := m.Start(context.Background(), "k", loginScript(t, "echo x; sleep 30")); err != nil {
+		t.Fatal(err)
+	}
+	waitLoginStatus(t, m, "k", "已退出")
+}
+
+func TestLoginCloseUnblocksStart(t *testing.T) {
+	t.Parallel()
+	m := newLoginManager()
+	m.promptWait = 10 * time.Second
+	cmd := loginScript(t, "sleep 30")
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.Start(context.Background(), "k", cmd)
+		done <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	m.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start still blocked after Close")
+	}
+	if _, err := m.Start(context.Background(), "k", loginScript(t, "echo y")); err == nil {
+		t.Fatal("Start after Close should fail")
+	}
+}
+
+func TestLoginStatusUnknownKey(t *testing.T) {
+	t.Parallel()
+	if _, ok := testLoginManager(t).Status("none"); ok {
+		t.Fatal("unknown key reported a login")
+	}
+}
+
+func testLoginRuntime(t *testing.T, cfg Config, sb capsandbox.Service) *Runtime {
+	t.Helper()
+	cfg.SetDefaults()
+	ctx, cancel := context.WithCancel(context.Background())
+	rt := &Runtime{
+		id: cfg.ID, cfg: cfg, workspace: rtworkspace.Static(t.TempDir()),
+		sandbox: sb, logins: newLoginManager(), processCtx: ctx, processCancel: cancel,
+	}
+	t.Cleanup(func() {
+		for _, hook := range rt.ShutdownHooks() {
+			hook()
+		}
+	})
+	return rt
+}
+
+func findLoginCommand(rt *Runtime) agentkit.Command {
+	for _, cmd := range rt.Commands() {
+		if strings.HasSuffix(cmd.Name(), "-login") {
+			return cmd
+		}
+	}
+	return nil
+}
+
+func TestCommandsIncludeLoginWhenConfigured(t *testing.T) {
+	t.Parallel()
+	rt := testLoginRuntime(t, Config{ID: "Codex", Command: []string{"x"}, LoginCommand: []string{"/bin/true"}}, capsandbox.Disabled())
+	cmd := findLoginCommand(rt)
+	if cmd == nil || cmd.Name() != "acp-codex-login" {
+		t.Fatalf("login command = %v", cmd)
+	}
+	plain := testLoginRuntime(t, Config{ID: "Codex", Command: []string{"x"}}, capsandbox.Disabled())
+	if len(plain.Commands()) != 1 || findLoginCommand(plain) != nil {
+		t.Fatal("login command contributed without loginCommand")
+	}
+}
+
+func TestLoginCommandUsesSandboxAndEnv(t *testing.T) {
+	t.Parallel()
+	script := loginScript(t, `echo https://auth.openai.com/z; echo "home=$CODEX_HOME"; sleep 30`).Args[1]
+	rec := &agenttest.RecordingSandbox{WrappedArgv: []string{"/bin/sh", script}}
+	login := []string{"codex", "login", "--device-auth"}
+	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, LoginCommand: login, Env: map[string]string{"CODEX_HOME": "/h"}}, rec)
+	cmd := findLoginCommand(rt)
+	out, err := cmd.CommandExec(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "https://auth.openai.com/z") || !strings.Contains(out, "/acp-codex-login status") {
+		t.Fatalf("output = %q", out)
+	}
+	if call, ok := rec.LastWrapCall(); !ok || !slices.Equal(call.Inner, login) {
+		t.Fatalf("wrap call = %+v", rec.Calls)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		status, err := cmd.CommandExec(context.Background(), "status")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(status, "运行中") && strings.Contains(status, "home=/h") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("status = %q", status)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestLoginCommandStatusWithoutLogin(t *testing.T) {
+	t.Parallel()
+	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, LoginCommand: []string{"/bin/true"}}, capsandbox.Disabled())
+	out, err := findLoginCommand(rt).CommandExec(adminCtx(), "status")
+	if err != nil || !strings.Contains(out, "没有进行中的登录") {
+		t.Fatalf("out=%q err=%v", out, err)
+	}
+}
+
+func TestLoginCommandMissingCLI(t *testing.T) {
+	t.Parallel()
+	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, LoginCommand: []string{"/nonexistent/codex"}}, capsandbox.Disabled())
+	_, err := findLoginCommand(rt).CommandExec(adminCtx(), "")
+	if err == nil || !strings.Contains(err.Error(), "loginCommand") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestLoginCommandUnknownArgs(t *testing.T) {
+	t.Parallel()
+	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, LoginCommand: []string{"/bin/true"}}, capsandbox.Disabled())
+	_, err := findLoginCommand(rt).CommandExec(adminCtx(), "foo")
+	if err == nil || !strings.Contains(err.Error(), "status") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestLoginCommandSanitizer(t *testing.T) {
+	t.Parallel()
+	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, LoginCommand: []string{"/bin/true"}}, capsandbox.Disabled())
+	s, ok := findLoginCommand(rt).(agentkit.CommandLogSanitizer)
+	if !ok {
+		t.Fatal("login command does not sanitize args")
+	}
+	for in, want := range map[string]string{"": "", "status": "status", "abc-123": "[redacted]"} {
+		if got := s.SanitizeArgsForLog(in); got != want {
+			t.Errorf("SanitizeArgsForLog(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestLoginStartWaitsForCodeAfterURL(t *testing.T) {
+	t.Parallel()
+	m := testLoginManager(t)
+	out, err := m.Start(context.Background(), "k", loginScript(t, "echo 'https://auth.openai.com/codex/device'; sleep 0.3; echo 'Enter this one-time code ABCD-EFGHI'; sleep 30"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "ABCD-EFGHI") {
+		t.Fatalf("output = %q", out)
+	}
+}
+
+func TestLoginCommandReportsEarlyFailure(t *testing.T) {
+	t.Parallel()
+	script := loginScript(t, "echo 'bwrap: execvp codex: No such file or directory'; exit 1").Args[1]
+	rec := &agenttest.RecordingSandbox{WrappedArgv: []string{"/bin/sh", script}}
+	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, LoginCommand: []string{"codex", "login"}}, rec)
+	out, err := findLoginCommand(rt).CommandExec(context.Background(), "")
+	if err == nil {
+		t.Fatalf("early failure reported as success: %q", out)
+	}
+	for _, want := range []string{"退出码 1", "execvp codex", "loginCommand"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q missing %q", err, want)
+		}
+	}
+}
+
+func adminCtx() context.Context {
+	return context.WithValue(context.Background(), agentkit.KeyIsAdmin, true)
+}
+
+func TestLoginCommandRequiresAdminWithoutSandbox(t *testing.T) {
+	t.Parallel()
+	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, LoginCommand: []string{"/bin/true"}}, capsandbox.Disabled())
+	for _, args := range []string{"", "status"} {
+		_, err := findLoginCommand(rt).CommandExec(context.Background(), args)
+		if err == nil || !strings.Contains(err.Error(), "仅管理员") {
+			t.Fatalf("args %q: err = %v", args, err)
+		}
+	}
+}
+
+func TestLoginStartSkipsNpmURLs(t *testing.T) {
+	t.Parallel()
+	m := testLoginManager(t)
+	out, err := m.Start(context.Background(), "k", loginScript(t, "echo 'npm warn deprecated x: see https://docs.npmjs.com/x'; sleep 1.5; echo 'https://auth.openai.com/codex/device'; echo 'ABCD-EFGHI'; sleep 30"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "auth.openai.com") || !strings.Contains(out, "ABCD-EFGHI") {
+		t.Fatalf("output = %q", out)
+	}
+}

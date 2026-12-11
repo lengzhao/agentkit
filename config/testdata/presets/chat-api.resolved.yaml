@@ -40,7 +40,7 @@ agent.claude.default:
     use: agent/acp-remote
 agent.codex.default:
     config:
-        authHint: Codex ACP 连接失败。请确认已安装 codex CLI 并执行 /sh codex login 完成授权后重试（或配置 CODEX_API_KEY / OPENAI_API_KEY）。
+        authHint: Codex ACP 认证失败。可执行 /acp-codex-login 远程登录，或配置 CODEX_API_KEY / OPENAI_API_KEY。
         autoApprove: false
         command:
             - npx
@@ -51,6 +51,12 @@ agent.codex.default:
             CODEX_API_KEY: ""
             OPENAI_API_KEY: test-key
         id: codex
+        loginCommand:
+            - npx
+            - -y
+            - '@openai/codex'
+            - login
+            - --device-auth
         releaseSubprocessAfterTurn: true
     deps:
         fs: filesystem.local.state
