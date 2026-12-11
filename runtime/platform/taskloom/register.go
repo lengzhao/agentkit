@@ -10,6 +10,8 @@ func init() {
 }
 
 var (
-	_ agentkit.Platform           = (*Platform)(nil)
-	_ agentkit.PlatformIdentifier = (*Platform)(nil)
+	_ agentkit.Platform            = (*Platform)(nil)
+	_ agentkit.PlatformIdentifier  = (*Platform)(nil)
+	_ agentkit.CommandProvider     = (*Platform)(nil)
+	_ agentkit.CommandLogSanitizer = taskCommand{}
 )

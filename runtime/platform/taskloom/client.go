@@ -1,6 +1,7 @@
 package taskloom
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,9 +14,10 @@ import (
 	"time"
 )
 
-// client reads the shared Taskloom business API with the Agent's own
-// credential. It only reads: every write goes through the Agent's tools, so
-// the adapter can never act on a task by itself.
+// client calls the shared Taskloom business API with the Agent's own
+// credential. The wake loop only reads: the Agent writes through its tools,
+// so the adapter never acts on a task by itself. The one write here is
+// comment, used only by the operator's /task post command.
 type client struct {
 	base          string
 	authorization string
@@ -148,12 +150,32 @@ func (c *client) commitsAfter(ctx context.Context, taskID string, after int64, l
 }
 
 func (c *client) get(ctx context.Context, path string, into any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
+	return c.do(ctx, http.MethodGet, path, nil, "", into)
+}
+
+// do sends one request. A write carries a JSON body and its Idempotency-Key;
+// a nil into discards the response body.
+func (c *client) do(ctx context.Context, method, path string, payload any, idempotencyKey string, into any) error {
+	var reqBody io.Reader
+	if payload != nil {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		reqBody = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, reqBody)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", c.authorization)
 	req.Header.Set("Accept", "application/json")
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if idempotencyKey != "" {
+		req.Header.Set("Idempotency-Key", idempotencyKey)
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err
@@ -167,13 +189,16 @@ func (c *client) get(ctx context.Context, path string, into any) error {
 	case resp.StatusCode == http.StatusUnauthorized:
 		return errAuth
 	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusForbidden:
-		return fmt.Errorf("%w: GET %s: %d", errGone, path, resp.StatusCode)
+		return fmt.Errorf("%w: %s %s: %d", errGone, method, path, resp.StatusCode)
 	case resp.StatusCode == http.StatusBadRequest:
-		return fmt.Errorf("%w: GET %s: %s", errBadRequest, path, strings.TrimSpace(string(body)))
+		return fmt.Errorf("%w: %s %s: %s", errBadRequest, method, path, strings.TrimSpace(string(body)))
 	case resp.StatusCode == http.StatusConflict:
-		return fmt.Errorf("%w: GET %s: %s", errConflict, path, strings.TrimSpace(string(body)))
+		return fmt.Errorf("%w: %s %s: %s", errConflict, method, path, strings.TrimSpace(string(body)))
 	case resp.StatusCode/100 != 2:
-		return fmt.Errorf("GET %s: %d %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
+		return fmt.Errorf("%s %s: %d %s", method, path, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if into == nil {
+		return nil
 	}
 	return json.Unmarshal(body, into)
 }
@@ -184,4 +209,71 @@ func newClient(base, authorization string, timeout time.Duration) *client {
 		authorization: authorization,
 		http:          &http.Client{Timeout: timeout},
 	}
+}
+
+// taskRow is one GET /tasks row as the /task command shows it.
+type taskRow struct {
+	Task      struct{ ID, Title string }
+	Position  struct{ Status, State, Waiting string }
+	Assignee  string
+	NextActor string
+	ForMe     bool
+	UpdatedAt time.Time
+}
+
+// listTasks reads one page of the tasks the Agent may read: its own work when
+// mine is set, otherwise every readable task; query keeps tasks whose title or
+// goal holds every word.
+func (c *client) listTasks(ctx context.Context, mine bool, query string, limit int) ([]taskRow, error) {
+	q := url.Values{}
+	if mine {
+		q.Set("mine", "true")
+	}
+	if query = strings.TrimSpace(query); query != "" {
+		q.Set("q", query)
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	path := "/tasks"
+	if len(q) > 0 {
+		path += "?" + q.Encode()
+	}
+	var rows []taskRow
+	return rows, c.get(ctx, path, &rows)
+}
+
+// taskPage is the part of GET /tasks/{id} the /task show command prints.
+type taskPage struct {
+	Task struct {
+		ID, Title, Goal, Criteria, Owner string
+	}
+	Position  struct{ Status, State, Waiting string }
+	Assignee  string
+	NextActor string
+	Questions []struct {
+		Asker, Body string
+	}
+	Children []struct {
+		TaskID, Title, Status string
+		Required              bool
+	}
+	Commits []struct {
+		Author, Kind, Body string
+		Sequence           int64
+		CreatedAt          time.Time
+	}
+	Earlier    bool
+	CanComment bool
+}
+
+func (c *client) task(ctx context.Context, taskID string) (taskPage, error) {
+	var v taskPage
+	return v, c.get(ctx, "/tasks/"+url.PathEscape(taskID), &v)
+}
+
+// comment appends a message commit to the task's timeline as the Agent.
+func (c *client) comment(ctx context.Context, taskID, body, idempotencyKey string) error {
+	return c.do(ctx, http.MethodPost, "/tasks/"+url.PathEscape(taskID)+"/commits",
+		map[string]string{"Body": body}, idempotencyKey, nil)
 }
