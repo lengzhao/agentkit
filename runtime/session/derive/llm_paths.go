@@ -8,6 +8,10 @@ import (
 	rtmedia "github.com/lengzhao/agentkit/runtime/media"
 )
 
+// sanitizeMessagesForLLM converts structured path fields (content part Source,
+// tool spill path) to model-facing absolute paths. Free text — user messages
+// and tool output — is passed through unchanged: it may legitimately contain
+// "local:" / "global:" (e.g. svc.cluster.local:8080) and is never a path field.
 func sanitizeMessagesForLLM(ctx context.Context, ws workspace.Service, msgs []agentkit.ModelMessage) []agentkit.ModelMessage {
 	if ws == nil || len(msgs) == 0 {
 		return msgs
@@ -27,11 +31,6 @@ func sanitizeMessageForLLM(ctx context.Context, ws workspace.Service, msg agentk
 			if src := part.Source; src != "" {
 				parts[i].Source = rtmedia.AgentLLMPath(ctx, ws, src)
 			}
-			if part.Type == "text" || part.Type == "" {
-				if t := part.Text; t != "" {
-					parts[i].Text = rtmedia.RewritePathsInText(ctx, ws, t)
-				}
-			}
 		}
 		msg.Content = parts
 	}
@@ -39,9 +38,6 @@ func sanitizeMessageForLLM(ctx context.Context, ws workspace.Service, msg agentk
 		results := make([]agentkit.ToolResult, len(msg.ToolResults))
 		for i, r := range msg.ToolResults {
 			results[i] = r
-			if r.Content != "" {
-				results[i].Content = rtmedia.RewritePathsInText(ctx, ws, r.Content)
-			}
 			if r.Audit != nil {
 				if spill := r.Audit[AuditSpillPath]; spill != "" {
 					audit := make(map[string]string, len(r.Audit))

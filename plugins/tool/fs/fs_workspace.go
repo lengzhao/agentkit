@@ -108,7 +108,6 @@ type workspaceFSOps interface {
 	find(ctx context.Context, req filesystem.FindRequest) (filesystem.FindResult, error)
 	llmPath(ctx context.Context, path string) string
 	resolveToolPath(ctx context.Context, path string) (string, error)
-	rewritePathsInText(ctx context.Context, text string) string
 }
 
 func buildWorkspaceTools(fs workspaceFSOps, maxBytes, maxMatches, maxResults, maxListEntries int, only []string) (agentkit.ToolPack, error) {
@@ -168,7 +167,7 @@ func buildWorkspaceTools(fs workspaceFSOps, maxBytes, maxMatches, maxResults, ma
 		if err != nil {
 			return "", err
 		}
-		return fs.rewritePathsInText(ctx, formatGrepResult(result)), nil
+		return formatGrepResult(result), nil
 	}).Description("Search file contents in the workspace using a regular expression or literal string. Respects .gitignore.").Build()
 	if err != nil {
 		return nil, err
@@ -184,7 +183,7 @@ func buildWorkspaceTools(fs workspaceFSOps, maxBytes, maxMatches, maxResults, ma
 		if err != nil {
 			return "", err
 		}
-		return fs.rewritePathsInText(ctx, formatFindResult(result)), nil
+		return formatFindResult(result), nil
 	}).Description("Find files by glob pattern (e.g. *.go, **/*.json). Paths are relative to the search directory. Respects .gitignore.").Build()
 	if err != nil {
 		return nil, err
@@ -205,7 +204,7 @@ func buildWorkspaceTools(fs workspaceFSOps, maxBytes, maxMatches, maxResults, ma
 		if truncated {
 			hint = fmt.Sprintf("%d entries limit reached. Use limit=%d for more", limit, limit*2)
 		}
-		return fs.rewritePathsInText(ctx, formatListResult(text, hint)), nil
+		return formatListResult(text, hint), nil
 	}).Description("List files and directories in a workspace path. Output includes dotfiles and marks directories with a trailing slash.").Build()
 	if err != nil {
 		return nil, err
@@ -313,13 +312,6 @@ func (a *fsAdapter) llmPath(ctx context.Context, path string) string {
 		}
 	}
 	return rtmedia.AgentLLMPath(ctx, a.workspace, path)
-}
-
-func (a *fsAdapter) rewritePathsInText(ctx context.Context, text string) string {
-	if a.workspace == nil {
-		return text
-	}
-	return rtmedia.RewritePathsInText(ctx, a.workspace, text)
 }
 
 func (a *fsAdapter) readImage(ctx context.Context, path string) (string, error) {

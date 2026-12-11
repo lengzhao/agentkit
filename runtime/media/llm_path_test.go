@@ -45,21 +45,6 @@ func TestAgentLLMPathGlobalResolvesAbsolute(t *testing.T) {
 	}
 }
 
-func TestRewritePathsInTextStripsLocalPrefix(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	ws := rtworkspace.Static(root)
-	ctx := context.Background()
-	want := filepath.Join(root, "work", "upload", "a.png")
-	out := rtmedia.RewritePathsInText(ctx, ws, "file local:work/upload/a.png here")
-	if strings.Contains(out, "local:") {
-		t.Fatalf("got %q", out)
-	}
-	if !strings.Contains(out, want) {
-		t.Fatalf("got %q, want substring %q", out, want)
-	}
-}
-
 type scopedRoots struct {
 	local  string
 	global string
