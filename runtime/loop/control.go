@@ -247,9 +247,11 @@ func (c *Control) CancelRoot(rootTurnID, reason string) bool {
 	return found
 }
 
-// cancelCause keeps the caller's reason as the context cause while still
+// cancelCause carries the caller's reason as the context cause while still
 // matching context.Canceled, so errors surfaced through the step context
 // (e.g. an aborted HTTP request) are classified as a cancelled turn, not a failure.
+// Its message stays "context canceled": net/http and other callers report the
+// cause verbatim, and the reason is delivered through PopCancelReason instead.
 func cancelCause(reason string) error {
 	if reason == "" {
 		return context.Canceled
@@ -259,9 +261,12 @@ func cancelCause(reason string) error {
 
 type cancelReasonError string
 
-func (e cancelReasonError) Error() string { return string(e) }
+func (e cancelReasonError) Error() string { return context.Canceled.Error() }
 
 func (e cancelReasonError) Unwrap() error { return context.Canceled }
+
+// Reason returns the reason passed to Cancel / CancelRoot.
+func (e cancelReasonError) Reason() string { return string(e) }
 
 func (c *Control) PopCancelReason() string {
 	var reason string
