@@ -118,6 +118,8 @@ func TestControlCancelCancelsStepContext(t *testing.T) {
 
 // A reasoned cancel must still match context.Canceled through the cause, or
 // downstream errors (an aborted model request) are reported as failed turns.
+// Its message matches context.Canceled too, so surfaced errors read the same
+// as an unreasoned cancel.
 func TestControlCancelCauseMatchesContextCanceled(t *testing.T) {
 	t.Parallel()
 
@@ -132,8 +134,14 @@ func TestControlCancelCauseMatchesContextCanceled(t *testing.T) {
 	if !errors.Is(cause, context.Canceled) {
 		t.Fatalf("cause %v does not match context.Canceled", cause)
 	}
-	if cause.Error() != "aborted" {
-		t.Fatalf("cause message = %q, want reason preserved", cause.Error())
+	// The message must stay "context canceled" (net/http reports the cause
+	// verbatim); the reason travels separately.
+	if cause.Error() != context.Canceled.Error() {
+		t.Fatalf("cause message = %q, want %q", cause.Error(), context.Canceled.Error())
+	}
+	r, ok := cause.(interface{ Reason() string })
+	if !ok || r.Reason() != "aborted" {
+		t.Fatalf("cause %T does not carry reason \"aborted\"", cause)
 	}
 }
 
