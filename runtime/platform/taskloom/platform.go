@@ -12,7 +12,11 @@
 //     someone else wrote to it while it is there; the Agent's own commits never
 //     wake it (no self-reply);
 //   - steer: a wake for a task whose turn is running is folded into that turn
-//     by the AgentKit runner.
+//     by the AgentKit runner;
+//   - continue: a turn that ends while its task still waits on the Agent (not
+//     delivered, not waiting on anyone else) is followed by a continuation wake,
+//     backing off while turns make no progress and pausing after a few (see
+//     continue.go).
 //
 // A running turn is not stopped when its task is cancelled or reassigned:
 // Taskloom has already fenced the execution, and this Agent has only Taskloom
@@ -26,6 +30,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lengzhao/agentkit"
@@ -54,6 +59,18 @@ type Config struct {
 	RequestTimeoutSeconds int `json:"requestTimeoutSeconds"`
 	// MaxBackoffSeconds caps the retry delay while Taskloom is unreachable.
 	MaxBackoffSeconds int `json:"maxBackoffSeconds"`
+	// ContinueAfterSeconds is how long after a turn ends, with its task still
+	// waiting on the Agent and nothing delivered, the task is woken again to
+	// continue. It doubles after each turn without progress. Default 120; -1
+	// turns continuation off.
+	ContinueAfterSeconds int `json:"continueAfterSeconds"`
+	// ContinueMaxIdle pauses continuation after this many turns in a row with no
+	// new commit by the Agent. Default 3.
+	ContinueMaxIdle int `json:"continueMaxIdle"`
+	// ContinueMaxRounds pauses continuation after this many continuation wakes
+	// in a row, progress or not. Default 20. Someone else writing to the task,
+	// the task re-entering the inbox, or a restart resumes it.
+	ContinueMaxRounds int `json:"continueMaxRounds"`
 }
 
 func (c *Config) SetDefaults() {
@@ -69,6 +86,15 @@ func (c *Config) SetDefaults() {
 	if c.MaxBackoffSeconds == 0 {
 		c.MaxBackoffSeconds = 60
 	}
+	if c.ContinueAfterSeconds == 0 {
+		c.ContinueAfterSeconds = 120
+	}
+	if c.ContinueMaxIdle == 0 {
+		c.ContinueMaxIdle = 3
+	}
+	if c.ContinueMaxRounds == 0 {
+		c.ContinueMaxRounds = 20
+	}
 }
 
 func (c *Config) Validate() error {
@@ -77,6 +103,9 @@ func (c *Config) Validate() error {
 	}
 	if c.PollSeconds < 1 || c.RequestTimeoutSeconds < 1 || c.MaxBackoffSeconds < c.PollSeconds {
 		return fmt.Errorf("platform/taskloom needs pollSeconds >= 1, requestTimeoutSeconds >= 1 and maxBackoffSeconds >= pollSeconds")
+	}
+	if c.ContinueAfterSeconds < 1 && c.ContinueAfterSeconds != -1 || c.ContinueMaxIdle < 1 || c.ContinueMaxRounds < 1 {
+		return fmt.Errorf("platform/taskloom needs continueAfterSeconds >= 1 (or -1 to turn continuation off), continueMaxIdle >= 1 and continueMaxRounds >= 1")
 	}
 	return nil
 }
@@ -91,6 +120,7 @@ type taskState struct {
 	// covered it. A task that stops waiting and later waits again re-enters the
 	// inbox and is woken, even when nobody else wrote to it.
 	waiting bool
+	cont    continuation
 }
 
 type Platform struct {
@@ -105,9 +135,21 @@ type Platform struct {
 	me      string
 	cursor  string
 	started bool
-	queue   []agentkit.MessageEvent
+	queue   []queued
 	backoff time.Duration
 	tasks   map[string]*taskState
+	now     func() time.Time
+
+	// Turn ends reported by Send, which runs on the runner's goroutines;
+	// Receive takes them under endMu and handles them on its own loop.
+	endMu sync.Mutex
+	ended []turnEnd
+}
+
+// queued is one wake waiting to be returned by Receive.
+type queued struct {
+	task string
+	ev   agentkit.MessageEvent
 }
 
 // New registers platform/taskloom.
@@ -131,6 +173,7 @@ func newPlatform(cfg Config, api *client) *Platform {
 		maxGap: time.Duration(cfg.MaxBackoffSeconds) * time.Second,
 		sleep:  sleepContext,
 		tasks:  map[string]*taskState{},
+		now:    time.Now,
 	}
 }
 
@@ -144,9 +187,10 @@ func (p *Platform) Receive(ctx context.Context) (agentkit.MessageEvent, error) {
 			return agentkit.MessageEvent{}, err
 		}
 		if len(p.queue) > 0 {
-			ev := p.queue[0]
+			q := p.queue[0]
 			p.queue = p.queue[1:]
-			return ev, nil
+			p.state(q.task).cont.running = true
+			return q.ev, nil
 		}
 		wait := p.poll
 		if p.backoff > 0 {
@@ -206,7 +250,7 @@ func (p *Platform) step(ctx context.Context) error {
 	}
 	if len(page.Changes) == 0 {
 		p.cursor = page.Cursor
-		return nil
+		return p.continuations(ctx)
 	}
 	ids := map[string]bool{}
 	all := false
@@ -222,7 +266,7 @@ func (p *Platform) step(ctx context.Context) error {
 		return err // keep the cursor: the same changes are read again
 	}
 	p.cursor = page.Cursor
-	return nil
+	return p.continuations(ctx)
 }
 
 // start takes the cursor before reading the inbox, so no change falls between
@@ -314,8 +358,9 @@ func (p *Platform) wakeIfNew(ctx context.Context, it pending) error {
 		return nil
 	}
 	st.woken = true
+	st.cont.reset(st.seen) // a person or the task's facts moved: continuation starts over
 	slog.Info("taskloom wake", "task", it.TaskID, "next_actor", it.NextActor, "first", first, "entered", entered, "new_commits", len(others))
-	p.queue = append(p.queue, p.event(it.TaskID, wakeText(it, title, others, first)))
+	p.queue = append(p.queue, queued{task: it.TaskID, ev: p.event(it.TaskID, wakeText(it, title, others, first))})
 	return nil
 }
 
@@ -338,12 +383,13 @@ func (p *Platform) event(taskID, text string) agentkit.MessageEvent {
 	return ev
 }
 
-// Send only logs turn outcomes: the Agent reports to people through Taskloom
-// tools, so nothing is posted.
+// Send posts nothing: the Agent reports to people through Taskloom tools. It
+// logs turn outcomes and hands turn ends to the continuation logic.
 func (p *Platform) Send(_ context.Context, out agentkit.OutboundEvent) error {
 	switch out.Type {
 	case agentkit.EventTurnEnd:
 		slog.Info("taskloom turn end", "session", rctx.OutboundRouteID(out), "data", truncate(string(out.Data), 300))
+		p.turnEnded(out)
 	case "error":
 		slog.Warn("taskloom turn error", "session", rctx.OutboundRouteID(out), "data", truncate(string(out.Data), 500))
 	}
