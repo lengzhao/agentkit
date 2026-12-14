@@ -4,6 +4,12 @@
 
 Go Agent Harness runtime built on [pluginkit](https://github.com/lengzhao/pluginkit).
 
+Realtime integration: [Doubao voice and video research and design draft (Chinese)](guides/doubao-realtime.zh.md).
+
+Detailed proposal: [Realtime voice interfaces and plugin assembly design (Chinese)](superpowers/specs/2026-12-10-realtime-voice-design.md).
+
+Implementation planning: [Realtime voice development sequence and acceptance criteria (Chinese)](superpowers/plans/2026-12-10-realtime-voice.md).
+
 Project README: [English](../README.md) · [中文](../README.zh.md)
 
 Most design documents in this directory are **Chinese** (`.zh.md` suffix). Use the links below; the Chinese index has the same structure with localized descriptions.
