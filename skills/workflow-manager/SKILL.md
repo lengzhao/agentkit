@@ -1,6 +1,6 @@
 ---
 name: workflow-manager
-description: 编写、修改、试跑和排查 AgentKit 的 workflows/*.json 管线（script、tool、model、agent step）。在这些情况使用：(1) 新建或修改 workflow 文件与同目录脚本，(2) 下游 tool 的参数是 object/array 或大 JSON 不能进主模型，(3) 按 step id 修失败步骤，(4) 修改 tools.runtime.workflow 或 tool.workflow.default。没有名为 workflow 的工具，模型入口是 workflow__<文件名>。字段读 references/schema.md，YAML 读 references/assembly.md。
+description: 在 AgentKit 中创建、试跑或修复 workflows/*.json 工作流，处理步骤依赖、结构化参数、workflow__ 工具发现和执行环境配置。
 ---
 
 # Workflow 维护

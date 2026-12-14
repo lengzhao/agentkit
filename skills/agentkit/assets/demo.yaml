@@ -1,0 +1,9 @@
+# Offline only. Apply after smoke-no-api-key.yaml and the CLI and assistant overlays.
+platform.default:
+  config:
+    prompt: "hello"
+llm.default:
+  use: llm/scripted
+  config:
+    steps:
+      - text: "AgentKit ready"

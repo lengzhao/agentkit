@@ -1,0 +1,5 @@
+# CLI transport only. Pair with assistant.yaml to restrict tools.
+platform.default:
+  use: platform/cli
+  config:
+    once: true

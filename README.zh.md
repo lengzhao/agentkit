@@ -56,6 +56,8 @@ flowchart TB
 
 ## 快速开始
 
+使用 AI 编程助手？安装 [AgentKit Skill](skills/README.md)，按需选择 preset、嵌入 Go 服务或开发插件。
+
 ### 环境要求
 
 - Go 1.26+
@@ -79,7 +81,7 @@ go run ./cmd/agent "帮我看看这个项目结构"
 go run ./cmd/agent -config presets/coding.yaml "你的任务"
 
 # 无 API Key 本地冒烟（scripted LLM）
-go run ./cmd/agent -config presets/coding-smoke.yaml "列出当前目录并读取 README"
+go run ./cmd/agent -config presets/smoke-no-api-key.yaml,skills/agentkit/assets/chat.yaml,skills/agentkit/assets/assistant.yaml,skills/agentkit/assets/demo.yaml
 ```
 
 ### 本地配置
@@ -122,8 +124,8 @@ agentkit/
 ├── plugins/            # 工具、Hook、Policy、Prompt、learning 等插件实现
 ├── cap/                # 可替换能力接口与 DTO（workspace、compaction、telemetry…）
 ├── examples/
-│   ├── agents/         # 子 Agent 定义示例
-│   └── skills/         # Agent Skill 示例（插件开发与配置更新）
+│   └── agents/         # 子 Agent 定义示例
+├── skills/             # AgentKit 接入与运行时管理技能
 └── docs/               # 架构与设计文档（中文）
 ```
 

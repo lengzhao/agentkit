@@ -1,0 +1,13 @@
+# Offline tool round trip. Requires echo.go registered by the host.
+platform.default:
+  config:
+    prompt: "repeat hello"
+llm.default:
+  use: llm/scripted
+  config:
+    steps:
+      - toolCalls:
+          - id: call-echo
+            name: demo_echo
+            input: '{"text":"hello"}'
+      - text: "Echo demo complete"

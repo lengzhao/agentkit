@@ -1,0 +1,4 @@
+interface:
+  display_name: "AgentKit Go 接入助手"
+  short_description: "为 Go 应用选择 AgentKit 配置、嵌入 Runner 并验证工具权限"
+  default_prompt: "用 $agentkit 检查当前 Go 项目，选择满足需求的最小配置并跑通离线示例。"
