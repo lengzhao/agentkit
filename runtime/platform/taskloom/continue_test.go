@@ -68,7 +68,7 @@ func TestTurnEndingUndeliveredIsContinued(t *testing.T) {
 	f.commit("A", "alice", "comment", "please do A")
 	p, c, ev := started(t, f, "A")
 
-	f.commit("A", "bot", "comment", "progress: half done")
+	f.add("A", commitView{Author: "bot", Kind: "comment", Body: "progress: half done", Files: []string{"log"}})
 	end(t, p, ev, capsession.TurnEndData{Steps: 3})
 	poll(t, p)
 	if len(p.queue) != 0 {
@@ -81,7 +81,7 @@ func TestTurnEndingUndeliveredIsContinued(t *testing.T) {
 	}
 	c.advance(time.Second)
 	ev2, text := next(t, p, 1)
-	if !strings.Contains(text, "自动续跑（第 1 次）") || !strings.Contains(text, "任务 A") || !strings.Contains(text, "read_task") {
+	if !strings.Contains(text, "自动续跑（第 1 次）") || !strings.Contains(text, "任务 A") || !strings.Contains(text, "read_task") || !strings.Contains(text, "ask") {
 		t.Fatalf("continuation text: %q", text)
 	}
 	if rctx.ResolveEnvelope(ev2, rctx.RoutePolicy{}).Conversation != rctx.ResolveEnvelope(ev, rctx.RoutePolicy{}).Conversation {
@@ -122,7 +122,7 @@ func TestNotContinuedWhenNoLongerWaitingOnAgent(t *testing.T) {
 func TestIdleTurnsBackOffThenPause(t *testing.T) {
 	f := newFake()
 	p, c, ev := started(t, f, "A")
-	f.commit("A", "bot", "comment", "progress")
+	f.commit("A", "bot", "question", "which network?")
 	delays := []time.Duration{}
 	for i := 0; i < 4; i++ {
 		end(t, p, ev, capsession.TurnEndData{})
@@ -175,7 +175,7 @@ func TestProgressKeepsBaseDelayUntilRoundLimit(t *testing.T) {
 	p.cfg.ContinueMaxRounds = 3
 	rounds := 0
 	for i := 0; i < 10; i++ {
-		f.commit("A", "bot", "comment", "still going")
+		f.add("A", commitView{Author: "bot", Kind: "comment", Body: "report", Files: []string{"f1"}})
 		end(t, p, ev, capsession.TurnEndData{})
 		poll(t, p)
 		due := p.tasks["A"].cont.due
@@ -197,6 +197,49 @@ func TestProgressKeepsBaseDelayUntilRoundLimit(t *testing.T) {
 	}
 }
 
+// A blocked task whose Agent only writes "still waiting" each round must not
+// keep continuing until the round limit: bare comments are not progress.
+func TestBareCommentsAreNotProgress(t *testing.T) {
+	f := newFake()
+	p, c, ev := started(t, f, "A")
+	turns := 0
+	for i := 0; i < 10; i++ {
+		f.commit("A", "bot", "comment", "仍在等待……")
+		end(t, p, ev, capsession.TurnEndData{Steps: 2})
+		poll(t, p)
+		turns++
+		due := p.tasks["A"].cont.due
+		if due.IsZero() {
+			break
+		}
+		c.advance(due.Sub(c.now()))
+		var text string
+		if ev, text = next(t, p, 1); text == "" {
+			t.Fatal("not continued")
+		}
+	}
+	if turns != 3 || !p.tasks["A"].cont.paused {
+		t.Fatalf("turns %d paused %v, want pause after 3 bare-comment turns", turns, p.tasks["A"].cont.paused)
+	}
+}
+
+func TestAdvances(t *testing.T) {
+	for _, tc := range []struct {
+		c    commitView
+		want bool
+	}{
+		{commitView{Kind: "comment", Body: "still waiting"}, false},
+		{commitView{Kind: "comment", Files: []string{"f"}}, true},
+		{commitView{Kind: "comment", Links: []struct{ URL string }{{URL: "https://x"}}}, true},
+		{commitView{Kind: "question"}, true},
+		{commitView{Kind: "result"}, true},
+	} {
+		if got := advances(tc.c); got != tc.want {
+			t.Errorf("advances(%+v) = %v, want %v", tc.c, got, tc.want)
+		}
+	}
+}
+
 func TestCancelledTurnIsNotContinuedFailedCountsIdle(t *testing.T) {
 	f := newFake()
 	p, c, ev := started(t, f, "A")
@@ -209,7 +252,7 @@ func TestCancelledTurnIsNotContinuedFailedCountsIdle(t *testing.T) {
 
 	f.commit("A", "alice", "comment", "retry please")
 	ev, _ = next(t, p, 2)
-	f.commit("A", "bot", "comment", "trying")
+	f.commit("A", "bot", "result", "trying")
 	end(t, p, ev, capsession.TurnEndData{Failed: true})
 	poll(t, p)
 	st := p.tasks["A"].cont

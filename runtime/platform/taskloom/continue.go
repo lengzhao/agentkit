@@ -117,7 +117,7 @@ func (p *Platform) afterTurn(ctx context.Context, e turnEnd) error {
 	progress := false
 	for _, cm := range commits {
 		c.mark = max(c.mark, cm.Sequence)
-		if cm.Author == p.me {
+		if cm.Author == p.me && advances(cm) {
 			progress = true
 		}
 	}
@@ -133,6 +133,14 @@ func (p *Platform) afterTurn(ctx context.Context, e turnEnd) error {
 	}
 	c.due = p.now().Add(p.continueDelay(c.idle))
 	return nil
+}
+
+// advances tells whether an Agent commit moves the task on. A bare comment
+// does not: a note like "still waiting" every round would otherwise keep a
+// blocked task continuing until the round limit. A question, a result, any
+// other kind, or a comment carrying files or links does.
+func advances(cm commitView) bool {
+	return cm.Kind != "comment" || len(cm.Files) > 0 || len(cm.Links) > 0
 }
 
 // continueDelay doubles the base delay per idle turn, up to a cap.
@@ -218,7 +226,8 @@ func (p *Platform) queuedFor(id string) bool {
 func continueText(it pending, round int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[Taskloom] 任务 %s「%s」上一轮执行已结束，但它仍在等你处理（你的角色：%s），且还没有提交结果。这是自动续跑（第 %d 次）。\n", it.TaskID, it.Title, it.NextActor, round)
-	fmt.Fprintf(&b, "先 read_task(task_id=%q) 核对你自己写过的进展，以及上一轮留下的后台进程和产物，再做下一步；完成就提交结果，需要人决定就提问。\n", it.TaskID)
-	b.WriteString("如果只是在等别的任务或外部条件、暂时没有事可做，不要再写重复的进展评论，直接调用 finish；连续几次没有新动作后会暂停自动续跑，直到有人回复或任务状态变化。")
+	fmt.Fprintf(&b, "先 read_task(task_id=%q) 核对你自己写过的进展，以及上一轮留下的后台进程和产物，再做下一步；完成就提交结果。\n", it.TaskID)
+	b.WriteString("如果被卡住（等别人的决定、权限、外部服务或别的任务），用 ask 向能解决的人提问，说明卡在哪、需要对方做什么；提问后会等对方回答再继续。\n")
+	b.WriteString("如果只是在等自己启动的后台进程跑完、暂时没有事可做，不要写「仍在等待」之类的进展评论，直接调用 finish。只有文字的评论不算进展，连续几轮没有进展会暂停自动续跑，直到有人回复或任务状态变化。")
 	return b.String()
 }
