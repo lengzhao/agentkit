@@ -109,10 +109,15 @@ func (f *fakeTaskloom) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 var seq int64
 
 func (f *fakeTaskloom) commit(task, author, kind, body string) {
+	f.add(task, commitView{Author: author, Kind: kind, Body: body})
+}
+
+func (f *fakeTaskloom) add(task string, c commitView) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	seq++
-	f.commits[task] = append(f.commits[task], commitView{ID: "c" + strconv.FormatInt(seq, 10), Author: author, Kind: kind, Body: body, Sequence: seq})
+	c.ID, c.Sequence = "c"+strconv.FormatInt(seq, 10), seq
+	f.commits[task] = append(f.commits[task], c)
 	f.events = append(f.events, change{TaskID: task, Kind: "task.changed"})
 }
 

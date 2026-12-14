@@ -64,6 +64,8 @@ type listRow struct {
 
 type commitView struct {
 	ID, Author, Kind, Body string
+	Files                  []string
+	Links                  []struct{ URL string }
 	Sequence               int64
 }
 
