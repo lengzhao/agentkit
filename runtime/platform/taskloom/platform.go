@@ -52,12 +52,12 @@ type Config struct {
 	// Authorization header value ("Bearer <secret>"); the secret never sits in
 	// config. Default TASKLOOM_AUTHORIZATION.
 	AuthorizationEnv string `json:"authorizationEnv"`
-	// PollSeconds is how often the change feed is read. Polling the feed costs
-	// one small HTTP request; the model is only woken when a task needs it.
+	// PollSeconds controls continuation checks and HTTP fallback polling.
+	// WebSocket changes are processed immediately.
 	PollSeconds int `json:"pollSeconds"`
 	// RequestTimeoutSeconds bounds each HTTP request. Default 15.
 	RequestTimeoutSeconds int `json:"requestTimeoutSeconds"`
-	// MaxBackoffSeconds caps the retry delay while Taskloom is unreachable.
+	// MaxBackoffSeconds caps HTTP backoff and sets the WebSocket retry interval.
 	MaxBackoffSeconds int `json:"maxBackoffSeconds"`
 	// ContinueAfterSeconds is how long after a turn ends, with its task still
 	// waiting on the Agent and nothing delivered, the task is woken again to
@@ -132,13 +132,14 @@ type Platform struct {
 	sleep  func(context.Context, time.Duration) error
 
 	// State touched only by the runner's Receive loop.
-	me      string
-	cursor  string
-	started bool
-	queue   []queued
-	backoff time.Duration
-	tasks   map[string]*taskState
-	now     func() time.Time
+	me          string
+	cursor      string
+	started     bool
+	queue       []queued
+	backoff     time.Duration
+	retryStream time.Time
+	tasks       map[string]*taskState
+	now         func() time.Time
 
 	// Turn ends reported by Send, which runs on the runner's goroutines;
 	// Receive takes them under endMu and handles them on its own loop.
@@ -179,8 +180,8 @@ func newPlatform(cfg Config, api *client) *Platform {
 
 func (p *Platform) PlatformID() string { return platformID }
 
-// Receive blocks until a task needs the Agent. It owns no goroutine: polling
-// happens inline, so cancelling ctx stops it and nothing outlives the runner.
+// Receive owns the socket while waiting. Returning an event releases it;
+// the next Receive resumes from the last successfully reviewed cursor.
 func (p *Platform) Receive(ctx context.Context) (agentkit.MessageEvent, error) {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -191,6 +192,22 @@ func (p *Platform) Receive(ctx context.Context) (agentkit.MessageEvent, error) {
 			p.queue = p.queue[1:]
 			p.state(q.task).cont.running = true
 			return q.ev, nil
+		}
+		if p.started && p.backoff == 0 && !time.Now().Before(p.retryStream) {
+			err := p.listen(ctx)
+			if err == nil {
+				continue
+			}
+			if ctx.Err() != nil {
+				return agentkit.MessageEvent{}, ctx.Err()
+			}
+			// An old server or a lost connection: catch up immediately over HTTP.
+			p.retryStream = time.Now().Add(p.maxGap)
+			slog.Debug("taskloom stream unavailable, using HTTP change feed")
+			if err = p.step(ctx); err != nil {
+				p.fail(err)
+			}
+			continue
 		}
 		wait := p.poll
 		if p.backoff > 0 {
@@ -248,6 +265,10 @@ func (p *Platform) step(ctx context.Context) error {
 		}
 		return err
 	}
+	return p.applyPage(ctx, page)
+}
+
+func (p *Platform) applyPage(ctx context.Context, page changePage) error {
 	if len(page.Changes) == 0 {
 		p.cursor = page.Cursor
 		return p.continuations(ctx)

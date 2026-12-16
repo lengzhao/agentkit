@@ -876,9 +876,9 @@ Keep each section concise. Preserve exact file paths, function names, and error 
 | `agentId` | `agentkit.AgentID` | — | AgentID optionally selects a strict AgentKit target for task wakes. Empty retains legacy bindings and steering. |
 | `baseUrl` | `string` | — | BaseURL is the Taskloom API root, e.g. http://taskloom:8899/v1. |
 | `authorizationEnv` | `string` | `TASKLOOM_AUTHORIZATION` | AuthorizationEnv names the environment variable holding the full Authorization header value ("Bearer <secret>"); the secret never sits in config. Default TASKLOOM_AUTHORIZATION. |
-| `pollSeconds` | `int` | `3` | PollSeconds is how often the change feed is read. Polling the feed costs one small HTTP request; the model is only woken when a task needs it. |
+| `pollSeconds` | `int` | `3` | PollSeconds controls continuation checks and HTTP fallback polling. WebSocket changes are processed immediately. |
 | `requestTimeoutSeconds` | `int` | `15` | RequestTimeoutSeconds bounds each HTTP request. Default 15. |
-| `maxBackoffSeconds` | `int` | `60` | MaxBackoffSeconds caps the retry delay while Taskloom is unreachable. |
+| `maxBackoffSeconds` | `int` | `60` | MaxBackoffSeconds caps HTTP backoff and sets the WebSocket retry interval. |
 | `continueAfterSeconds` | `int` | `120` | ContinueAfterSeconds is how long after a turn ends, with its task still waiting on the Agent and nothing delivered, the task is woken again to continue. It doubles after each turn without progress. Default 120; -1 turns continuation off. |
 | `continueMaxIdle` | `int` | `3` | ContinueMaxIdle pauses continuation after this many turns in a row with no new commit by the Agent. Default 3. |
 | `continueMaxRounds` | `int` | `20` | ContinueMaxRounds pauses continuation after this many continuation wakes in a row, progress or not. Default 20. Someone else writing to the task, the task re-entering the inbox, or a restart resumes it. |
