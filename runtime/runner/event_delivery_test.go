@@ -134,3 +134,22 @@ func TestMalformedEventDeliveryRejectedBeforeExecution(t *testing.T) {
 		}
 	}
 }
+
+func TestTaskDeliverySteersBusyOnly(t *testing.T) {
+	for _, kind := range []string{"task.update", "task.ready"} {
+		event := userEvent("s:1", "change")
+		event.Envelope.Metadata = map[string]any{"eventDelivery": map[string]any{"type": kind, "id": "e1"}}
+		loop := &eventBusyLoop{}
+		runToCompletion(t, runner.Config{}, &scriptedPlatform{events: []agentkit.MessageEvent{event}}, loop)
+		if loop.steered != 1 || loop.lastSession != "" {
+			t.Fatalf("%s: steers=%d session=%q", kind, loop.steered, loop.lastSession)
+		}
+		if kind == "task.update" {
+			idle := &agentRecordingLoop{}
+			runToCompletion(t, runner.Config{}, &scriptedPlatform{events: []agentkit.MessageEvent{event}}, idle)
+			if idle.lastSession != "" {
+				t.Fatal("update woke idle task")
+			}
+		}
+	}
+}

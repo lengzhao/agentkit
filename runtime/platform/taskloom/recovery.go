@@ -1,0 +1,368 @@
+package taskloom
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"time"
+
+	"github.com/lengzhao/agentkit/cap/ingress"
+	rtingress "github.com/lengzhao/agentkit/runtime/ingress"
+)
+
+// One record per task, scoped by API, installation, tenant and authenticated
+// subject. No credentials, prompts or tool output are written to the journal.
+type workState struct {
+	Sequence int64
+	Status   string
+	// Business wait and an unconfirmed local execution can coexist.
+	Waiting        bool
+	ReadyAfterStop bool
+	Retries        int
+	Reminded       bool
+	Due, Updated   time.Time
+}
+type journalPage struct {
+	Cursor string
+	Tasks  map[string]workState
+}
+
+func (p *Platform) routeChange(x change) {
+	if x.TaskID == "" || x.Action == "" {
+		return
+	}
+	id := x.TaskID
+	st := p.state(id)
+	if x.Sequence <= st.work.Sequence {
+		return
+	}
+	st.work.Sequence = x.Sequence
+	st.work.Updated = p.now()
+	w := &st.work
+	if x.Action == "ready" || x.Action == "stop" {
+		w.Waiting = false
+	} else if x.Action == "update" && x.Reason == "task.wait" {
+		w.Waiting = true
+	}
+	if w.Status == "interrupted" {
+		return
+	}
+	if w.Status == "stopping" {
+		// Keep the one outstanding stop until the runner acknowledges termination.
+		if x.Action == "ready" {
+			w.ReadyAfterStop = true
+		} else if x.Action == "stop" || w.Waiting {
+			w.ReadyAfterStop = false
+		}
+		return
+	}
+	switch x.Action {
+	case "stop":
+		p.queue = slices.DeleteFunc(p.queue, func(q queued) bool { return q.task == id })
+		if st.work.Status == "running" {
+			ev := rtingress.WithEventDelivery(p.event(id, "/stop"), ingress.EventDelivery{Type: "task.stop", ExplicitAgent: p.cfg.AgentID != ""})
+			p.queue = append(p.queue, queued{control: true, task: id, ev: ev})
+			w.Status = "stopping"
+		} else {
+			w.Status = "stopped"
+		}
+		st.work.Due = time.Time{}
+	case "ready", "update":
+		if w.Status == "failed" || w.Status == "retry" {
+			return
+		}
+		if x.Action == "update" && x.Reason == "task.wait" && st.work.Status != "running" {
+			p.queue = slices.DeleteFunc(p.queue, func(q queued) bool { return q.task == id && !q.control })
+			st.work.Status = "waiting"
+			st.work.Due = time.Time{}
+		}
+		if x.Action == "update" && st.work.Status != "running" {
+			return
+		}
+		text := fmt.Sprintf("[Taskloom] 任务 %s 有新动态（%s）。先 read_task(task_id=%q) 核对当前事实和已有操作。完成用 submit_result，等待用 wait，需要回答用 ask。", id, x.Reason, id)
+		ev := p.event(id, text)
+		ev = rtingress.WithEventDelivery(ev, ingress.EventDelivery{Type: "task." + x.Action, ID: fmt.Sprint(x.Sequence), ExplicitAgent: p.cfg.AgentID != ""})
+		if x.Action == "ready" {
+			status := "queued"
+			if st.work.Status == "running" {
+				status = "running"
+			}
+			w.Status = status
+			w.Due = time.Time{}
+			if status == "queued" {
+				w.Reminded = false
+			}
+		}
+		// Collapse outstanding updates; the recipient re-reads the whole task.
+		for j, q := range p.queue {
+			if q.task == id && !q.control {
+				p.queue[j].ev = ev
+				return
+			}
+		}
+		p.queue = append(p.queue, queued{task: id, ev: ev, control: x.Action == "update"})
+	}
+}
+
+// A successful turn gets at most one close-out request, never a progress
+// loop. Transport errors have a separate finite budget. Recheck ForMe before
+// any delivery so submissions, waits and reassignments win races.
+func (p *Platform) recoverEnds(ctx context.Context) error {
+	p.endMu.Lock()
+	ends := p.ended
+	p.ended = nil
+	p.endMu.Unlock()
+	now := p.now()
+	for _, end := range ends {
+		id := p.taskOf(end.channel)
+		if id == "" {
+			continue
+		}
+		st := p.state(id)
+		w := &st.work
+		if w.Status == "stopping" {
+			if !end.confirmed {
+				continue
+			}
+			p.queue = slices.DeleteFunc(p.queue, func(q queued) bool { return q.task == id && q.control })
+			w.Status = "stopped"
+			w.Updated = now
+			if w.ReadyAfterStop {
+				w.ReadyAfterStop = false
+				w.Status = "retry"
+				w.Due = now
+			}
+			continue
+		}
+		if w.Status == "retry" && (end.permanent || end.cancelled) {
+			w.Status = "failed"
+			if end.cancelled {
+				w.Status = "stopped"
+			}
+			w.Due = time.Time{}
+			w.Updated = now
+			continue
+		}
+		if w.Status != "running" && !(w.Status == "checking" && end.failed) {
+			continue
+		}
+		w.Updated = now
+		switch {
+		case end.cancelled:
+			w.Status = "stopped"
+		case end.permanent:
+			w.Status = "failed"
+		case end.failed:
+			delays := [...]time.Duration{10 * time.Second, time.Minute, 5 * time.Minute}
+			if w.Retries >= len(delays) {
+				w.Status = "failed"
+				continue
+			}
+			w.Status = "retry"
+			w.Due = now.Add(delays[w.Retries])
+			w.Retries++
+		default:
+			w.Retries = 0
+			w.Status = "checking"
+			w.Due = now.Add(p.poll)
+		}
+	}
+	var ids []string
+	for id, st := range p.tasks {
+		w := st.work
+		if (w.Status == "retry" || w.Status == "checking") && !now.Before(w.Due) {
+			ids = append(ids, id)
+		}
+	}
+	if p.journal != "" {
+		for id, st := range p.tasks {
+			w := &st.work
+			switch w.Status {
+			case "interrupted", "failed", "unfinished":
+			default:
+				continue
+			}
+			// Only a local operator may authorize recovery after checking the
+			// previous process. Bind the request to this exact journal entry.
+			file := fmt.Sprintf("%s.%x.retry", p.journal, sha256.Sum256([]byte(fmt.Sprintf("%s/%d/%d", id, w.Sequence, w.Updated.UnixNano()))))
+			if _, err := os.Stat(file); err == nil {
+				w.Status = "retry"
+				w.Retries = 0
+				w.Reminded = false
+				w.Due = now
+				ids = append(ids, id)
+				slog.Info("taskloom operator requested recovery", "task", id)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	sort.Strings(ids)
+	inbox, err := p.api.inbox(ctx)
+	if err != nil {
+		return err
+	}
+	ready := map[string]bool{}
+	for _, it := range inbox {
+		ready[it.TaskID] = it.ForMe
+	}
+	for _, id := range ids {
+		st := p.state(id)
+		w := &st.work
+		w.Due = time.Time{}
+		w.Updated = now
+		if !ready[id] {
+			// /tasks?mine=true excludes explicit waits. Read the authoritative
+			// detail only when this execution leaves the inbox.
+			detail, err := p.api.task(ctx, id)
+			if err != nil && !errors.Is(err, errGone) {
+				return err
+			}
+			st.waiting = false
+			w.Waiting = detail.Wait != nil
+			w.Status = "idle"
+			if w.Waiting {
+				w.Status = "waiting"
+			}
+			continue
+		}
+		w.Waiting = false
+		text := "上次执行异常。先检查原会话、外部操作、文件及 PR，确认没有重复执行风险后再恢复。"
+		if w.Status == "checking" {
+			if w.Reminded || p.cfg.ContinueAfterSeconds < 0 {
+				w.Status = "unfinished"
+				continue
+			}
+			w.Reminded = true
+			text = "收尾提醒：上一轮没有交代结果。请核对已有工作，不要重复执行。完成用 submit_result，等待用 wait，需要回答用 ask。"
+		}
+		w.Status = "queued"
+		if !p.queuedFor(id) {
+			p.queue = append(p.queue, queued{task: id, ev: p.event(id, fmt.Sprintf("[Taskloom] 任务 %s，先 read_task。%s", id, text))})
+		}
+	}
+	return nil
+}
+
+func (p *Platform) checkpoint(ctx context.Context, cursor string) error {
+	if err := p.recoverEnds(ctx); err != nil {
+		if saveErr := p.persist(); saveErr != nil {
+			return saveErr
+		}
+		return err
+	}
+	old := p.cursor
+	p.cursor = cursor
+	if err := p.persist(); err != nil {
+		p.cursor = old
+		return err
+	}
+	return nil
+}
+
+func (p *Platform) persist() error {
+	if p.journal == "" {
+		return nil
+	}
+	page := journalPage{p.cursor, map[string]workState{}}
+	for id, s := range p.tasks {
+		page.Tasks[id] = s.work
+	}
+	b, err := json.Marshal(page)
+	if err != nil {
+		return err
+	}
+	if string(b) == p.lastWrite {
+		return nil
+	}
+	dir := filepath.Dir(p.journal)
+	f, err := os.CreateTemp(dir, ".pending-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(b); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err = os.Rename(f.Name(), p.journal); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	if err = d.Sync(); err != nil {
+		return err
+	}
+	p.lastWrite = string(b)
+	return nil
+}
+
+func (p *Platform) restore(ctx context.Context, v viewer) (bool, error) {
+	if err := os.MkdirAll(p.cfg.StateDir, 0700); err != nil {
+		return false, err
+	}
+	scope := sha256.Sum256([]byte(p.api.base + "\x00" + p.PlatformInstance() + "\x00" + v.Tenant + "\x00" + v.Subject))
+	path := filepath.Join(p.cfg.StateDir, fmt.Sprintf("%x.json", scope[:16]))
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		p.journal = path
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var page journalPage
+	if err = json.Unmarshal(b, &page); err != nil {
+		return false, err
+	}
+	if page.Cursor == "" {
+		return false, fmt.Errorf("missing taskloom journal cursor")
+	}
+	inbox, err := p.api.inbox(ctx)
+	if err != nil {
+		return false, err
+	}
+	ready := map[string]bool{}
+	for _, it := range inbox {
+		ready[it.TaskID] = it.ForMe
+	}
+	for id, w := range page.Tasks {
+		st := p.state(id)
+		st.woken = true
+		st.waiting = ready[id]
+		switch w.Status {
+		case "running", "stopping":
+			// Eligibility cannot prove an earlier worker has exited.
+			w.Status = "interrupted"
+			w.ReadyAfterStop = false
+			w.Updated = p.now()
+		case "queued":
+			if ready[id] {
+				p.queue = append(p.queue, queued{task: id, ev: p.event(id, fmt.Sprintf("[Taskloom] 任务 %s 尚未派发。先 read_task 核对已有操作，避免重复。", id))})
+			} else {
+				w.Status = "checking"
+				w.Due = p.now()
+			}
+		}
+		st.work = w
+	}
+	p.journal = path
+	p.cursor = page.Cursor
+	return true, p.persist()
+}

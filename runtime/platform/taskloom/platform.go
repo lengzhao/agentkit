@@ -6,21 +6,9 @@
 // the Agent's MCP tools, so business rules, fencing and authorization remain
 // in Taskloom.
 //
-// What the adapter decides (Agent-layer concerns; Taskloom keeps the rest):
-//   - wake: a task enters the Agent's inbox (first seen, or back after it
-//     stopped waiting on the Agent, e.g. its required subtasks completed), or
-//     someone else wrote to it while it is there; the Agent's own commits never
-//     wake it (no self-reply);
-//   - steer: a wake for a task whose turn is running is folded into that turn
-//     by the AgentKit runner;
-//   - continue: a turn that ends while its task still waits on the Agent (not
-//     delivered, not waiting on anyone else) is followed by a continuation wake,
-//     backing off while turns make no progress and pausing after a few (see
-//     continue.go).
-//
-// A running turn is not stopped when its task is cancelled or reassigned:
-// Taskloom has already fenced the execution, and this Agent has only Taskloom
-// tools, so its remaining writes are rejected and the turn ends on its own.
+// New servers supply per-viewer actions. The legacy inbox path is retained
+// for bootstrap, cursor expiry and servers without action hints. Normal turn
+// completion never schedules a continuation loop.
 package taskloom
 
 import (
@@ -52,25 +40,20 @@ type Config struct {
 	// Authorization header value ("Bearer <secret>"); the secret never sits in
 	// config. Default TASKLOOM_AUTHORIZATION.
 	AuthorizationEnv string `json:"authorizationEnv"`
-	// PollSeconds controls continuation checks and HTTP fallback polling.
+	// PollSeconds controls recovery checks and HTTP fallback polling.
 	// WebSocket changes are processed immediately.
 	PollSeconds int `json:"pollSeconds"`
 	// RequestTimeoutSeconds bounds each HTTP request. Default 15.
 	RequestTimeoutSeconds int `json:"requestTimeoutSeconds"`
 	// MaxBackoffSeconds caps HTTP backoff and sets the WebSocket retry interval.
 	MaxBackoffSeconds int `json:"maxBackoffSeconds"`
-	// ContinueAfterSeconds is how long after a turn ends, with its task still
-	// waiting on the Agent and nothing delivered, the task is woken again to
-	// continue. It doubles after each turn without progress. Default 120; -1
-	// turns continuation off.
+	// StateDir stores the account-scoped cursor and recovery journal.
+	StateDir string `json:"stateDir,omitempty"`
+	// Deprecated: old continuation options remain parseable during upgrades.
+	// A negative ContinueAfterSeconds disables recovery for old opt-out configs.
 	ContinueAfterSeconds int `json:"continueAfterSeconds"`
-	// ContinueMaxIdle pauses continuation after this many turns in a row with no
-	// new commit by the Agent. Default 3.
-	ContinueMaxIdle int `json:"continueMaxIdle"`
-	// ContinueMaxRounds pauses continuation after this many continuation wakes
-	// in a row, progress or not. Default 20. Someone else writing to the task,
-	// the task re-entering the inbox, or a restart resumes it.
-	ContinueMaxRounds int `json:"continueMaxRounds"`
+	ContinueMaxIdle      int `json:"continueMaxIdle"`
+	ContinueMaxRounds    int `json:"continueMaxRounds"`
 }
 
 func (c *Config) SetDefaults() {
@@ -111,8 +94,7 @@ func (c *Config) Validate() error {
 }
 
 // taskState is what the adapter remembers about one task in this process.
-// Nothing is persisted: after a restart every task in the inbox is woken once
-// and the Agent continues from read_task.
+// StateDir enables durable event tracking independently of the session log.
 type taskState struct {
 	seen  int64 // last timeline sequence already reported to the Agent
 	woken bool  // woken at least once since this process started
@@ -120,7 +102,7 @@ type taskState struct {
 	// covered it. A task that stops waiting and later waits again re-enters the
 	// inbox and is woken, even when nobody else wrote to it.
 	waiting bool
-	cont    continuation
+	work    workState
 }
 
 type Platform struct {
@@ -132,14 +114,15 @@ type Platform struct {
 	sleep  func(context.Context, time.Duration) error
 
 	// State touched only by the runner's Receive loop.
-	me          string
-	cursor      string
-	started     bool
-	queue       []queued
-	backoff     time.Duration
-	retryStream time.Time
-	tasks       map[string]*taskState
-	now         func() time.Time
+	me                 string
+	cursor             string
+	started            bool
+	queue              []queued
+	backoff            time.Duration
+	retryStream        time.Time
+	journal, lastWrite string
+	tasks              map[string]*taskState
+	now                func() time.Time
 
 	// Turn ends reported by Send, which runs on the runner's goroutines;
 	// Receive takes them under endMu and handles them on its own loop.
@@ -149,8 +132,9 @@ type Platform struct {
 
 // queued is one wake waiting to be returned by Receive.
 type queued struct {
-	task string
-	ev   agentkit.MessageEvent
+	control bool
+	task    string
+	ev      agentkit.MessageEvent
 }
 
 // New registers platform/taskloom.
@@ -189,8 +173,15 @@ func (p *Platform) Receive(ctx context.Context) (agentkit.MessageEvent, error) {
 		}
 		if len(p.queue) > 0 {
 			q := p.queue[0]
+			st := p.state(q.task)
+			if !q.control {
+				st.work.Status = "running"
+				st.work.Updated = p.now()
+			}
+			if err := p.persist(); err != nil {
+				return agentkit.MessageEvent{}, err
+			}
 			p.queue = p.queue[1:]
-			p.state(q.task).cont.running = true
 			return q.ev, nil
 		}
 		if p.started && p.backoff == 0 && !time.Now().Before(p.retryStream) {
@@ -270,8 +261,37 @@ func (p *Platform) step(ctx context.Context) error {
 
 func (p *Platform) applyPage(ctx context.Context, page changePage) error {
 	if len(page.Changes) == 0 {
-		p.cursor = page.Cursor
-		return p.continuations(ctx)
+		return p.checkpoint(ctx, page.Cursor)
+	}
+	// Sequence zero denotes the legacy feed. New feeds never infer
+	// business readiness by diffing comments.
+	if page.Changes[0].Sequence > 0 {
+		// The server omits task events once read access is revoked.
+		// Recheck visibility before releasing any wakes from this page.
+		var accessSeq int64
+		for _, ev := range page.Changes {
+			if ev.Kind == "access.changed" {
+				accessSeq = ev.Sequence
+			}
+		}
+		if accessSeq > 0 {
+			for id, st := range p.tasks {
+				switch st.work.Status {
+				case "queued", "running", "retry", "checking":
+				default:
+					continue
+				}
+				if _, err := p.api.task(ctx, id); errors.Is(err, errGone) {
+					p.routeChange(change{Sequence: accessSeq, TaskID: id, Action: "stop"})
+				} else if err != nil {
+					return err
+				}
+			}
+		}
+		for _, ev := range page.Changes {
+			p.routeChange(ev)
+		}
+		return p.checkpoint(ctx, page.Cursor)
 	}
 	ids := map[string]bool{}
 	all := false
@@ -286,8 +306,7 @@ func (p *Platform) applyPage(ctx context.Context, page changePage) error {
 	if err := p.review(ctx, ids, all); err != nil {
 		return err // keep the cursor: the same changes are read again
 	}
-	p.cursor = page.Cursor
-	return p.continuations(ctx)
+	return p.checkpoint(ctx, page.Cursor)
 }
 
 // start takes the cursor before reading the inbox, so no change falls between
@@ -305,10 +324,22 @@ func (p *Platform) start(ctx context.Context) error {
 		return err
 	}
 	p.me = v.Subject
+	if p.journal == "" && p.cfg.StateDir != "" {
+		loaded, err := p.restore(ctx, v)
+		if err != nil {
+			return err
+		}
+		if loaded {
+			p.started = true
+			return nil
+		}
+	}
 	if err := p.review(ctx, nil, true); err != nil {
 		return err
 	}
-	p.cursor = page.Cursor
+	if err := p.checkpoint(ctx, page.Cursor); err != nil {
+		return err
+	}
 	p.started = true
 	slog.Info("taskloom platform started", "agent", p.me, "tenant", v.Tenant)
 	return nil
@@ -358,6 +389,10 @@ func (p *Platform) state(id string) *taskState {
 // stays there only when someone other than the Agent wrote to it.
 func (p *Platform) wakeIfNew(ctx context.Context, it pending) error {
 	st := p.state(it.TaskID)
+	switch st.work.Status {
+	case "interrupted", "stopping", "failed", "retry":
+		return nil
+	}
 	// Before the first wake the history is not reported, only its position.
 	title, commits, err := p.api.commitsAfter(ctx, it.TaskID, st.seen, !st.woken)
 	if errors.Is(err, errGone) {
@@ -379,7 +414,12 @@ func (p *Platform) wakeIfNew(ctx context.Context, it pending) error {
 		return nil
 	}
 	st.woken = true
-	st.cont.reset(st.seen) // a person or the task's facts moved: continuation starts over
+	if st.work.Status != "running" {
+		st.work.Status = "queued"
+		st.work.Reminded = false
+	}
+	st.work.Waiting = false
+	st.work.Updated = p.now()
 	slog.Info("taskloom wake", "task", it.TaskID, "next_actor", it.NextActor, "first", first, "entered", entered, "new_commits", len(others))
 	p.queue = append(p.queue, queued{task: it.TaskID, ev: p.event(it.TaskID, wakeText(it, title, others, first))})
 	return nil
@@ -405,13 +445,14 @@ func (p *Platform) event(taskID, text string) agentkit.MessageEvent {
 }
 
 // Send posts nothing: the Agent reports to people through Taskloom tools. It
-// logs turn outcomes and hands turn ends to the continuation logic.
+// records turn outcomes for bounded recovery and close-out checks.
 func (p *Platform) Send(_ context.Context, out agentkit.OutboundEvent) error {
 	switch out.Type {
 	case agentkit.EventTurnEnd:
 		slog.Info("taskloom turn end", "session", rctx.OutboundRouteID(out), "data", truncate(string(out.Data), 300))
-		p.turnEnded(out)
+		p.turnEnded(out, false)
 	case "error":
+		p.turnEnded(out, true)
 		slog.Warn("taskloom turn error", "session", rctx.OutboundRouteID(out), "data", truncate(string(out.Data), 500))
 	}
 	return nil
@@ -426,7 +467,7 @@ func wakeText(it pending, title string, others []commitView, first bool) string 
 			fmt.Fprintf(&b, "- %s（%s）：%s\n", c.Author, c.Kind, truncate(strings.TrimSpace(c.Body), 800))
 		}
 	}
-	fmt.Fprintf(&b, "只处理这个任务：先 read_task(task_id=%q) 读取完整情况再按规则推进；处理完或需要等待别人时调用 finish。", it.TaskID)
+	fmt.Fprintf(&b, "只处理这个任务：先 read_task(task_id=%q) 读取完整情况再按规则推进；完成用 submit_result，等待用 wait，需要回答用 ask。核对已有操作后再执行，避免重复副作用。", it.TaskID)
 	return b.String()
 }
 

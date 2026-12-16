@@ -51,7 +51,7 @@ func (p *Platform) listen(ctx context.Context) error {
 		}
 	}()
 	defer func() { close(stop); c.Close(); <-done }()
-	// Continuations must run even when no task changes arrive.
+	// Recovery checks must run even when no task changes arrive.
 	tick := time.NewTicker(p.poll)
 	defer tick.Stop()
 	ping := time.NewTicker(20 * time.Second)
@@ -68,7 +68,7 @@ func (p *Platform) listen(ctx context.Context) error {
 				return err
 			}
 		case <-tick.C:
-			if err := p.continuations(ctx); err != nil {
+			if err := p.checkpoint(ctx, p.cursor); err != nil {
 				return err
 			}
 		case <-ping.C:

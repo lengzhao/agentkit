@@ -876,12 +876,13 @@ Keep each section concise. Preserve exact file paths, function names, and error 
 | `agentId` | `agentkit.AgentID` | — | AgentID optionally selects a strict AgentKit target for task wakes. Empty retains legacy bindings and steering. |
 | `baseUrl` | `string` | — | BaseURL is the Taskloom API root, e.g. http://taskloom:8899/v1. |
 | `authorizationEnv` | `string` | `TASKLOOM_AUTHORIZATION` | AuthorizationEnv names the environment variable holding the full Authorization header value ("Bearer <secret>"); the secret never sits in config. Default TASKLOOM_AUTHORIZATION. |
-| `pollSeconds` | `int` | `3` | PollSeconds controls continuation checks and HTTP fallback polling. WebSocket changes are processed immediately. |
+| `pollSeconds` | `int` | `3` | PollSeconds controls recovery checks and HTTP fallback polling. WebSocket changes are processed immediately. |
 | `requestTimeoutSeconds` | `int` | `15` | RequestTimeoutSeconds bounds each HTTP request. Default 15. |
 | `maxBackoffSeconds` | `int` | `60` | MaxBackoffSeconds caps HTTP backoff and sets the WebSocket retry interval. |
-| `continueAfterSeconds` | `int` | `120` | ContinueAfterSeconds is how long after a turn ends, with its task still waiting on the Agent and nothing delivered, the task is woken again to continue. It doubles after each turn without progress. Default 120; -1 turns continuation off. |
-| `continueMaxIdle` | `int` | `3` | ContinueMaxIdle pauses continuation after this many turns in a row with no new commit by the Agent. Default 3. |
-| `continueMaxRounds` | `int` | `20` | ContinueMaxRounds pauses continuation after this many continuation wakes in a row, progress or not. Default 20. Someone else writing to the task, the task re-entering the inbox, or a restart resumes it. |
+| `stateDir` | `string` | — | StateDir stores the account-scoped cursor and recovery journal. |
+| `continueAfterSeconds` | `int` | `120` | Deprecated: old continuation options remain parseable during upgrades. A negative ContinueAfterSeconds disables recovery for old opt-out configs. |
+| `continueMaxIdle` | `int` | `3` |  |
+| `continueMaxRounds` | `int` | `20` |  |
 
 ## `platform/timer`
 
@@ -1061,7 +1062,7 @@ Keep each section concise. Preserve exact file paths, function names, and error 
 | `shutdownTimeoutSeconds` | `int` | — | ShutdownTimeoutSeconds bounds how long shutdown waits for in-flight turns to finish on normal exit (e.g. platform EOF). 0 waits indefinitely. SIGINT/SIGTERM use immediate abandon (see shutdownGraceSecondsOnSignal). |
 | `shutdownGraceSecondsOnSignal` | `int` | — | ShutdownGraceSecondsOnSignal caps wait after SIGINT/SIGTERM once in-flight turns are cancelled. 0 abandons immediately (default). |
 | `sessionScope` | `string` | — | SessionScope collapses platform delivery SessionIDs for Loop locking and history: "channel" (default), "thread", or "user". |
-| `maxConcurrentTurns` | `int` | `64` | MaxConcurrentTurns caps how many turns run at once across distinct effective sessions. Defaults to 64. Ordering within one session is always preserved. |
+| `maxConcurrentTurns` | `int` | — | MaxConcurrentTurns caps how many turns run at once across distinct effective sessions. Zero leaves cross-session concurrency uncapped. Ordering within one session is always preserved. |
 | `inject` | `[]string` | — | Inject lists fields prepended to each inbound user message as [meta sender_id=... timestamp="..." task_id="..." ...]. Built-in tokens: sender_id, sender_name, sender_email, mentions, platform, chat_id, thread_id, timestamp, task_id, trace_id, language, custom.*, or any Metadata key. L0 config.base.yaml defaults to sender_id, sender_name, timestamp; inject: [] disables. |
 | `defaultTimezone` | `string` | — | DefaultTimezone is the fallback IANA timezone for inject timestamp when the platform does not implement UserTimezoneProvider. |
 
