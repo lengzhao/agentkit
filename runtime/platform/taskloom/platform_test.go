@@ -17,15 +17,16 @@ import (
 
 // fakeTaskloom serves the read endpoints the adapter uses from mutable state.
 type fakeTaskloom struct {
-	mu      sync.Mutex
-	down    bool
-	events  []change
-	inbox   []pending
-	commits map[string][]commitView
-	gone    map[string]bool
-	auth    string
-	floor   int      // cursors below this were cleaned up: 409 resync_required
-	reads   []string // task view requests, path and query
+	mu          sync.Mutex
+	down        bool
+	waitingTask string
+	events      []change
+	inbox       []pending
+	commits     map[string][]commitView
+	gone        map[string]bool
+	auth        string
+	floor       int      // cursors below this were cleaned up: 409 resync_required
+	reads       []string // task view requests, path and query
 }
 
 func newFake() *fakeTaskloom {
@@ -100,6 +101,13 @@ func (f *fakeTaskloom) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			page, d.Earlier = page[len(page)-100:], true
 		}
 		d.Commits = page
+		if f.waitingTask == id {
+			write(struct {
+				taskDetail
+				Wait struct{}
+			}{taskDetail: d})
+			return
+		}
 		write(d)
 	default:
 		http.NotFound(w, r)
