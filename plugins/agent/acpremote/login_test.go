@@ -381,3 +381,84 @@ func TestLoginStartSkipsNpmURLs(t *testing.T) {
 		t.Fatalf("output = %q", out)
 	}
 }
+
+// pastedCodeLogin stands in for `claude auth login`: it prints the link, reads
+// the pasted code, echoes it back and succeeds only for want.
+func pastedCodeLogin(t *testing.T, want string) []string {
+	t.Helper()
+	script := loginScript(t, `echo "If the browser didn't open, visit:"
+echo "https://claude.ai/oauth/authorize?code=true&state=s"
+printf 'Paste code here if prompted > '
+read code
+echo "received $code"
+[ "$code" = "`+want+`" ] && exit 0
+echo "invalid code $code"
+exit 3`).Args[1]
+	return []string{"/bin/sh", script}
+}
+
+func TestLoginCommandSubmitsPastedCode(t *testing.T) {
+	t.Parallel()
+	const code = "abcd1234#state99"
+	rt := testLoginRuntime(t, Config{ID: "claude", Command: []string{"x"}, LoginCommand: pastedCodeLogin(t, code)}, capsandbox.Disabled())
+	cmd := findLoginCommand(rt)
+	out, err := cmd.CommandExec(adminCtx(), "")
+	if err != nil || !strings.Contains(out, "claude.ai/oauth/authorize") || !strings.Contains(out, "/acp-claude-login <授权码>") {
+		t.Fatalf("start: out=%q err=%v", out, err)
+	}
+	out, err = cmd.CommandExec(adminCtx(), code)
+	if err != nil || !strings.Contains(out, "登录成功") {
+		t.Fatalf("submit: out=%q err=%v", out, err)
+	}
+	status, err := cmd.CommandExec(adminCtx(), "status")
+	if err != nil || !strings.Contains(status, "退出码 0") {
+		t.Fatalf("status: %q err=%v", status, err)
+	}
+	for _, part := range []string{"abcd1234", "state99"} {
+		if strings.Contains(status, part) {
+			t.Fatalf("status leaks the pasted code: %q", status)
+		}
+	}
+}
+
+func TestLoginCommandReportsRejectedCode(t *testing.T) {
+	t.Parallel()
+	rt := testLoginRuntime(t, Config{ID: "claude", Command: []string{"x"}, LoginCommand: pastedCodeLogin(t, "right-code")}, capsandbox.Disabled())
+	cmd := findLoginCommand(rt)
+	if _, err := cmd.CommandExec(adminCtx(), ""); err != nil {
+		t.Fatal(err)
+	}
+	_, err := cmd.CommandExec(adminCtx(), "wrong-code")
+	if err == nil || !strings.Contains(err.Error(), "退出码 3") || !strings.Contains(err.Error(), "/acp-claude-login") {
+		t.Fatalf("err = %v", err)
+	}
+	if strings.Contains(err.Error(), "wrong-code") {
+		t.Fatalf("error leaks the pasted code: %v", err)
+	}
+}
+
+func TestLoginCommandSubmitNeedsRunningLogin(t *testing.T) {
+	t.Parallel()
+	rt := testLoginRuntime(t, Config{ID: "claude", Command: []string{"x"}, LoginCommand: []string{"/bin/true"}}, capsandbox.Disabled())
+	_, err := findLoginCommand(rt).CommandExec(adminCtx(), "abcd1234")
+	if err == nil || !strings.Contains(err.Error(), "先执行 /acp-claude-login") {
+		t.Fatalf("err = %v", err)
+	}
+	_, err = findLoginCommand(rt).CommandExec(adminCtx(), "two words")
+	if err == nil || !strings.Contains(err.Error(), "用法") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestLoginSubmitStillRunning(t *testing.T) {
+	t.Parallel()
+	m := testLoginManager(t)
+	m.submitWait = 200 * time.Millisecond
+	if _, err := m.Start(context.Background(), "k", loginScript(t, "echo https://claude.ai/x; read code; sleep 30")); err != nil {
+		t.Fatal(err)
+	}
+	_, _, exited, err := m.Submit(context.Background(), "k", "abcd1234")
+	if err != nil || exited {
+		t.Fatalf("exited=%v err=%v", exited, err)
+	}
+}

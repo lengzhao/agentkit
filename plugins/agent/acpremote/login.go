@@ -23,6 +23,10 @@ const (
 	// loginSettle is how long output keeps being collected after the URL:
 	// CLIs print the one-time code on the lines after the link.
 	loginSettle = time.Second
+	// loginSubmitWait bounds how long a pasted code waits for the CLI to finish.
+	loginSubmitWait = 60 * time.Second
+	// loginCodeMax bounds a pasted authorization code.
+	loginCodeMax = 4096
 	// loginOutputCap bounds the retained login output.
 	loginOutputCap   = 64 << 10
 	loginStatusLines = 20
@@ -32,8 +36,12 @@ var (
 	loginANSI = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
 	// A URL counts once whitespace ends it, so a URL split across writes is whole.
 	loginURL = regexp.MustCompile(`https?://\S+\s`)
+	// loginCode is a pasted authorization code as CLIs read it: one line of
+	// printable non-space characters.
+	loginCode = regexp.MustCompile(`^[\x21-\x7e]+$`)
 
 	errLoginClosed = errors.New("acp-remote: login manager closed")
+	errNoLogin     = errors.New("acp-remote: no running login")
 )
 
 // loginManager runs CLI login commands in the background, at most one per key
@@ -43,6 +51,7 @@ type loginManager struct {
 	timeout    time.Duration
 	promptWait time.Duration
 	settle     time.Duration
+	submitWait time.Duration
 
 	mu        sync.Mutex
 	logins    map[string]*loginProcess
@@ -56,6 +65,7 @@ func newLoginManager() *loginManager {
 		timeout:    loginTimeout,
 		promptWait: loginPromptWait,
 		settle:     loginSettle,
+		submitWait: loginSubmitWait,
 		logins:     map[string]*loginProcess{},
 		closing:    make(chan struct{}),
 	}
@@ -73,6 +83,33 @@ type loginProcess struct {
 	done     chan struct{}
 	exitCode int // written before done is closed
 	timer    *time.Timer
+
+	// submitted is the pasted code, kept only to redact it from output.
+	submitMu  sync.Mutex
+	submitted string
+}
+
+// output returns the login output with any pasted code redacted.
+func (p *loginProcess) output() string {
+	p.submitMu.Lock()
+	code := p.submitted
+	p.submitMu.Unlock()
+	return redactLoginCode(p.out.String(), code)
+}
+
+// redactLoginCode removes a pasted code, and the parts of a code#state pair,
+// from CLI output that may echo it.
+func redactLoginCode(out, code string) string {
+	if code == "" {
+		return out
+	}
+	parts := append([]string{code}, strings.Split(code, "#")...)
+	for _, part := range parts {
+		if len(part) >= 4 {
+			out = strings.ReplaceAll(out, part, "[code]")
+		}
+	}
+	return out
 }
 
 // Write receives both stdout and stderr of the login command.
@@ -178,7 +215,7 @@ func (m *loginManager) Start(ctx context.Context, key string, cmd *exec.Cmd) (st
 	case <-ctx.Done():
 	case <-m.closing:
 	}
-	return p.out.String(), nil
+	return p.output(), nil
 }
 
 // Status reports whether the login under key is running and its recent output.
@@ -195,11 +232,52 @@ func (m *loginManager) Status(key string) (string, bool) {
 		state = fmt.Sprintf("已退出（退出码 %d）", p.exitCode)
 	default:
 	}
-	lines := strings.Split(strings.TrimRight(p.out.String(), "\n"), "\n")
+	lines := strings.Split(strings.TrimRight(p.output(), "\n"), "\n")
 	if len(lines) > loginStatusLines {
 		lines = lines[len(lines)-loginStatusLines:]
 	}
 	return state + "\n" + strings.Join(lines, "\n"), true
+}
+
+// Submit writes a pasted authorization code to the running login under key
+// and waits up to submitWait for it to finish. It returns the output written
+// after the code (code redacted) and, once finished, the exit code.
+func (m *loginManager) Submit(ctx context.Context, key, code string) (out string, exitCode int, exited bool, err error) {
+	m.mu.Lock()
+	p := m.logins[key]
+	m.mu.Unlock()
+	if p == nil {
+		return "", 0, false, errNoLogin
+	}
+	select {
+	case <-p.done:
+		return "", 0, false, errNoLogin
+	default:
+	}
+	p.submitMu.Lock()
+	p.submitted = code
+	p.submitMu.Unlock()
+	before := len(p.output())
+	if _, err := io.WriteString(p.stdin, code+"\n"); err != nil {
+		return "", 0, false, errNoLogin
+	}
+	wait := time.NewTimer(m.submitWait)
+	defer wait.Stop()
+	select {
+	case <-p.done:
+		exited = true
+		exitCode = p.exitCode
+	case <-wait.C:
+	case <-ctx.Done():
+	case <-m.closing:
+	}
+	all := p.output()
+	if before <= len(all) {
+		out = all[before:]
+	} else {
+		out = all
+	}
+	return out, exitCode, exited, nil
 }
 
 // Exited reports the exit code once the login under key has finished.
@@ -275,11 +353,11 @@ type loginCommand struct{ runtime *Runtime }
 func (c loginCommand) Name() string { return loginCommandName(c.runtime.id) }
 func (loginCommand) Alias() string  { return "" }
 func (c loginCommand) Description() string {
-	return fmt.Sprintf("remote login for this ACP agent's CLI: /%[1]s starts or restarts, /%[1]s status shows progress", c.Name())
+	return fmt.Sprintf("remote login for this ACP agent's CLI: /%[1]s starts or restarts, /%[1]s <code> submits the code the sign-in page shows, /%[1]s status shows progress", c.Name())
 }
 
-// SanitizeArgsForLog redacts anything but the known subcommand; a later
-// login flow may pass a pasted authorization code here.
+// SanitizeArgsForLog redacts anything but the known subcommand: other args
+// are a pasted authorization code.
 func (loginCommand) SanitizeArgsForLog(args string) string {
 	switch args = strings.TrimSpace(args); args {
 	case "", "status":
@@ -290,7 +368,7 @@ func (loginCommand) SanitizeArgsForLog(args string) string {
 }
 
 func (c loginCommand) usage() string {
-	return fmt.Sprintf("用法：/%[1]s 开始或重新开始登录；/%[1]s status 查看登录进度。", c.Name())
+	return fmt.Sprintf("用法：/%[1]s 开始或重新开始登录；/%[1]s <授权码> 提交授权页面显示的授权码；/%[1]s status 查看登录进度。", c.Name())
 }
 
 func (c loginCommand) CommandExec(ctx context.Context, args string) (string, error) {
@@ -313,7 +391,7 @@ func (c loginCommand) CommandExec(ctx context.Context, args string) (string, err
 		}
 		return fmt.Sprintf("没有进行中的登录，执行 /%s 开始。", c.Name()), nil
 	default:
-		return "", errors.New(c.usage())
+		return c.submit(ctx, key, strings.TrimSpace(args))
 	}
 	cwd, err := resolveACPCwd(ctx, a.workspace, a.cfg)
 	if err != nil {
@@ -339,7 +417,29 @@ func (c loginCommand) CommandExec(ctx context.Context, args string) (string, err
 		}
 		return out + "\n\n登录命令已完成，可直接继续对话。", nil
 	}
-	return out + fmt.Sprintf("\n\n完成授权后直接继续对话；可用 /%s status 查看进度。", c.Name()), nil
+	return out + fmt.Sprintf("\n\n在自己的设备上打开链接完成授权后直接继续对话；如果授权页面显示了授权码，发送 /%[1]s <授权码> 提交。可用 /%[1]s status 查看进度。", c.Name()), nil
+}
+
+// submit passes a pasted authorization code to the running login.
+func (c loginCommand) submit(ctx context.Context, key, code string) (string, error) {
+	if len(code) > loginCodeMax || !loginCode.MatchString(code) {
+		return "", errors.New(c.usage())
+	}
+	out, exitCode, exited, err := c.runtime.logins.Submit(ctx, key, code)
+	if errors.Is(err, errNoLogin) {
+		return "", fmt.Errorf("没有等待授权码的登录，先执行 /%s 获取授权链接。\n%s", c.Name(), c.usage())
+	}
+	if err != nil {
+		return "", err
+	}
+	out = strings.TrimSpace(out)
+	if !exited {
+		return fmt.Sprintf("已提交授权码，登录仍在进行；可用 /%s status 查看进度。", c.Name()), nil
+	}
+	if exitCode != 0 {
+		return "", fmt.Errorf("登录失败（退出码 %d）：\n%s\n请重新执行 /%s 获取新的授权链接。", exitCode, out, c.Name())
+	}
+	return "登录成功，可直接继续对话。", nil
 }
 
 var (
