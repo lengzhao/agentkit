@@ -300,6 +300,16 @@ agent.claude.default:
 
 - **API Key**：`OPENAI_API_KEY` 等（`/env add` 写入 `global:secrets.enc.json`，或 export；需 L1 配置 `credentials.*.config.secretsKey`）
 - **自定义网关 / 代理**：`ANTHROPIC_BASE_URL` 指向兼容 Anthropic Messages API 的 base URL
+- **订阅登录（`login`）**：需安装 `@anthropic-ai/claude-code`。授权页面会显示授权码，由 CLI 从 stdin 读取，所以配置 `input: stdin`；`/acp-claude-login` 返回 claude.ai 授权链接，用户登录后用 `/acp-claude-login <授权码>` 提交。凭据写入 `CLAUDE_CONFIG_DIR/.credentials.json`（在 `env` 中把 `CLAUDE_CONFIG_DIR` 设为租户目录内的路径，ACP 子进程与登录命令共用）：
+
+```yaml
+    login:
+      command: [claude, auth, login, --claudeai]
+      input: stdin
+      statusCommand: [claude, auth, status]
+      env:
+        BROWSER: "true"
+```
 - 通过 `/agent use claude` 或 chat-api `agent_id=claude` 切换；主 agent 也可 `delegate` 到 `claude`
 
 **Codex CLI（`codex-acp`）**：Codex CLI 没有官方内置 ACP（[openai/codex#30052](https://github.com/openai/codex/issues/30052) 仍 open），通过 `npx @agentclientprotocol/codex-acp` 启动 ACP 子进程（agentclientprotocol 组织维护的适配器，包内自带兼容版本的 `@openai/codex` 依赖，可用 `CODEX_PATH` 指定其他 codex 二进制）。适配器在 initialize 时声明 ACP auth methods：ChatGPT 登录（远程环境设 `NO_BROWSER=1` 隐藏）或 API key（`CODEX_API_KEY` 优先于 `OPENAI_API_KEY`）；L0 不设 `authMethod`，凭证由 env 注入，或用 `/acp-codex-login` 远程登录：
@@ -313,7 +323,8 @@ agent.codex.default:
     cwd: work
     releaseSubprocessAfterTurn: true
     authHint: "Codex ACP 认证失败。可执行 /acp-codex-login 远程登录，或配置 CODEX_API_KEY / OPENAI_API_KEY。"
-    loginCommand: [npx, -y, "@openai/codex", login, --device-auth]
+    login:
+      command: [npx, -y, "@openai/codex", login, --device-auth]
     env:
       CODEX_API_KEY: ${var:CODEX_API_KEY:-}
       OPENAI_API_KEY: ${var:OPENAI_API_KEY:-}
@@ -324,7 +335,11 @@ agent.codex.default:
 ```
 
 - 通过 `/agent use codex` 或 chat-api `agent_id=codex` 切换；主 agent 也可 `delegate` 到 `codex`
-- **远程登录（`loginCommand`）**：配置后实例贡献 `/acp-<id>-login`。它在与 ACP 子进程相同的 env、沙箱和工作目录中后台运行登录命令，把输出（设备码链接与一次性码）返回给用户，用户在自己的设备上完成授权；`/acp-<id>-login status` 查看进度，重复执行会终止旧的登录重新开始，15 分钟超时。登录完成后直接继续对话。
+- **远程登录（`login`）**：配置 `login.command` 后实例贡献 `/acp-<id>-login`。它在与 ACP 子进程相同的 env、沙箱和工作目录中后台运行登录命令，把输出（设备码链接与一次性码）返回给用户，用户在自己的设备上完成授权；`/acp-<id>-login status` 查看进度，重复执行会终止旧的登录重新开始。登录完成后直接继续对话。各 CLI 的差异都在配置里：
+  - `input`：留空表示授权后 CLI 自行完成（设备码，如 Codex）；`stdin` 表示 CLI 从 stdin 读取授权页面显示的授权码，用户用 `/acp-<id>-login <授权码>` 提交，最多等 60 秒返回结果。授权码不出现在回复、`status` 与命令日志中。
+  - `statusCommand`：可选，以退出码判断是否已登录（如 `claude auth status`）。登录命令退出 0 后再用它核验；没有进行中的登录时，`status` 也运行它报告"已登录 / 未登录"，不展示其输出。
+  - `timeout`：登录最长等待时间（Go duration，默认 `15m`）。进行中的登录只存在于发起它的进程，多实例部署应不超过会话粘性时长。
+  - `env`：只用于登录与状态命令的环境变量（如 `BROWSER: "true"` 不尝试打开浏览器），与 ACP 子进程的 `env` 合并。
   - 登录态位置：默认 `$HOME/.codex`。未启用沙箱时是 agentkit 进程用户的家目录，全体共用一份；启用沙箱（默认 `homeRef: "."`）时 `$HOME` 为租户根，每租户一份，`homeRef: host` 则全局一份。也可在 `env` 中设置 `CODEX_HOME`（按 ACP 运行环境内的路径，目录需预先存在）。
   - 租户隔离只由沙箱保证，多租户部署必须启用沙箱。未启用沙箱时凭据全体用户共用，`/acp-codex-login`（含 `status`，其中有一次性码）仅 `commands.config.admins` 中的管理员可执行，未配置管理员则无人可执行；启用沙箱后每个租户可各自登录。
 
