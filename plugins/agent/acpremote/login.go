@@ -27,6 +27,10 @@ const (
 	loginSubmitWait = 60 * time.Second
 	// loginCodeMax bounds a pasted authorization code.
 	loginCodeMax = 4096
+	// loginCodePieceMin is the shortest code piece redacted from output.
+	loginCodePieceMin = 8
+	// loginStatusWait bounds the login status command.
+	loginStatusWait = 30 * time.Second
 	// loginOutputCap bounds the retained login output.
 	loginOutputCap   = 64 << 10
 	loginStatusLines = 20
@@ -39,6 +43,8 @@ var (
 	// loginCode is a pasted authorization code as CLIs read it: one line of
 	// printable non-space characters.
 	loginCode = regexp.MustCompile(`^[\x21-\x7e]+$`)
+	// loginCodeSep splits a pasted code into pieces that output may echo.
+	loginCodeSep = regexp.MustCompile(`[^A-Za-z0-9_-]+`)
 
 	errLoginClosed = errors.New("acp-remote: login manager closed")
 	errNoLogin     = errors.New("acp-remote: no running login")
@@ -60,9 +66,11 @@ type loginManager struct {
 	closeOnce sync.Once
 }
 
-func newLoginManager() *loginManager {
+func newLoginManager() *loginManager { return newLoginManagerWithTimeout(loginTimeout) }
+
+func newLoginManagerWithTimeout(timeout time.Duration) *loginManager {
 	return &loginManager{
-		timeout:    loginTimeout,
+		timeout:    timeout,
 		promptWait: loginPromptWait,
 		settle:     loginSettle,
 		submitWait: loginSubmitWait,
@@ -97,15 +105,15 @@ func (p *loginProcess) output() string {
 	return redactLoginCode(p.out.String(), code)
 }
 
-// redactLoginCode removes a pasted code, and the parts of a code#state pair,
-// from CLI output that may echo it.
+// redactLoginCode removes a pasted code from CLI output that may echo it,
+// whole or in the pieces between separators (code#state, code.part).
 func redactLoginCode(out, code string) string {
 	if code == "" {
 		return out
 	}
-	parts := append([]string{code}, strings.Split(code, "#")...)
-	for _, part := range parts {
-		if len(part) >= 4 {
+	out = strings.ReplaceAll(out, code, "[code]")
+	for _, part := range loginCodeSep.Split(code, -1) {
+		if len(part) >= loginCodePieceMin {
 			out = strings.ReplaceAll(out, part, "[code]")
 		}
 	}
@@ -368,7 +376,67 @@ func (loginCommand) SanitizeArgsForLog(args string) string {
 }
 
 func (c loginCommand) usage() string {
-	return fmt.Sprintf("用法：/%[1]s 开始或重新开始登录；/%[1]s <授权码> 提交授权页面显示的授权码；/%[1]s status 查看登录进度。", c.Name())
+	if c.runtime.cfg.Login.Input == LoginInputStdin {
+		return fmt.Sprintf("用法：/%[1]s 开始或重新开始登录；/%[1]s <授权码> 提交授权页面显示的授权码；/%[1]s status 查看登录进度。", c.Name())
+	}
+	return fmt.Sprintf("用法：/%[1]s 开始或重新开始登录；/%[1]s status 查看登录进度。", c.Name())
+}
+
+// loginEnv is the ACP env plus login-only variables.
+func (a *Runtime) loginEnv() map[string]string {
+	if len(a.cfg.Login.Env) == 0 {
+		return a.cfg.Env
+	}
+	env := make(map[string]string, len(a.cfg.Env)+len(a.cfg.Login.Env))
+	for k, v := range a.cfg.Env {
+		env[k] = v
+	}
+	for k, v := range a.cfg.Login.Env {
+		env[k] = v
+	}
+	return env
+}
+
+// loginVerified runs the configured status command; ok without one.
+func (a *Runtime) loginVerified(ctx context.Context) (configured, ok bool, err error) {
+	if len(a.cfg.Login.StatusCommand) == 0 {
+		return false, true, nil
+	}
+	cwd, err := resolveACPCwd(ctx, a.workspace, a.cfg)
+	if err != nil {
+		return true, false, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, loginStatusWait)
+	defer cancel()
+	cmd, err := buildACPCmd(ctx, ctx, a.sandbox, cwd, a.cfg.Login.StatusCommand, a.loginEnv())
+	if err != nil {
+		return true, false, err
+	}
+	// The output may name the account; only the exit status is reported.
+	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return true, false, nil
+		}
+		return true, false, err
+	}
+	return true, true, nil
+}
+
+// statusSuffix reports the verified sign-in state when a status command is set.
+func (c loginCommand) statusSuffix(ctx context.Context) string {
+	configured, ok, err := c.runtime.loginVerified(ctx)
+	switch {
+	case !configured:
+		return ""
+	case err != nil:
+		return "\n登录状态检查失败：" + err.Error()
+	case ok:
+		return "\n登录状态：已登录。"
+	default:
+		return "\n登录状态：未登录。"
+	}
 }
 
 func (c loginCommand) CommandExec(ctx context.Context, args string) (string, error) {
@@ -387,17 +455,23 @@ func (c loginCommand) CommandExec(ctx context.Context, args string) (string, err
 	case "":
 	case "status":
 		if status, ok := a.logins.Status(key); ok {
-			return status, nil
+			if _, exited := a.logins.Exited(key); !exited {
+				return status, nil
+			}
+			return status + c.statusSuffix(ctx), nil
 		}
-		return fmt.Sprintf("没有进行中的登录，执行 /%s 开始。", c.Name()), nil
+		return fmt.Sprintf("没有进行中的登录，执行 /%s 开始。", c.Name()) + c.statusSuffix(ctx), nil
 	default:
+		if a.cfg.Login.Input != LoginInputStdin {
+			return "", fmt.Errorf("该登录不需要提交授权码，在授权页面完成即可。\n%s", c.usage())
+		}
 		return c.submit(ctx, key, strings.TrimSpace(args))
 	}
 	cwd, err := resolveACPCwd(ctx, a.workspace, a.cfg)
 	if err != nil {
 		return "", err
 	}
-	cmd, err := buildACPCmd(ctx, a.processCtx, a.sandbox, cwd, a.cfg.LoginCommand, a.cfg.Env)
+	cmd, err := buildACPCmd(ctx, a.processCtx, a.sandbox, cwd, a.cfg.Login.Command, a.loginEnv())
 	if err != nil {
 		return "", err
 	}
@@ -406,18 +480,21 @@ func (c loginCommand) CommandExec(ctx context.Context, args string) (string, err
 		return "", err
 	}
 	if err != nil {
-		return "", fmt.Errorf("登录命令 %v 无法启动：%w；请安装对应 CLI 或调整 loginCommand", a.cfg.LoginCommand, err)
+		return "", fmt.Errorf("登录命令 %v 无法启动：%w；请安装对应 CLI 或调整 loginCommand", a.cfg.Login.Command, err)
 	}
 	out = strings.TrimRight(out, "\n")
 	// A sandbox wrapper starts even when the CLI is missing inside it, so an
 	// early non-zero exit is the only sign of a broken login command.
 	if code, exited := a.logins.Exited(key); exited {
 		if code != 0 {
-			return "", fmt.Errorf("登录命令 %v 退出（退出码 %d）：\n%s\n请确认对应 CLI 可用或调整 loginCommand", a.cfg.LoginCommand, code, out)
+			return "", fmt.Errorf("登录命令 %v 退出（退出码 %d）：\n%s\n请确认对应 CLI 可用或调整 loginCommand", a.cfg.Login.Command, code, out)
 		}
 		return out + "\n\n登录命令已完成，可直接继续对话。", nil
 	}
-	return out + fmt.Sprintf("\n\n在自己的设备上打开链接完成授权后直接继续对话；如果授权页面显示了授权码，发送 /%[1]s <授权码> 提交。可用 /%[1]s status 查看进度。", c.Name()), nil
+	if a.cfg.Login.Input == LoginInputStdin {
+		return out + fmt.Sprintf("\n\n在自己的设备上打开链接完成授权，再发送 /%[1]s <授权页面显示的授权码> 提交。可用 /%[1]s status 查看进度。", c.Name()), nil
+	}
+	return out + fmt.Sprintf("\n\n在自己的设备上完成授权后直接继续对话；可用 /%s status 查看进度。", c.Name()), nil
 }
 
 // submit passes a pasted authorization code to the running login.
@@ -438,6 +515,12 @@ func (c loginCommand) submit(ctx context.Context, key, code string) (string, err
 	}
 	if exitCode != 0 {
 		return "", fmt.Errorf("登录失败（退出码 %d）：\n%s\n请重新执行 /%s 获取新的授权链接。", exitCode, out, c.Name())
+	}
+	if configured, ok, err := c.runtime.loginVerified(ctx); configured && (err != nil || !ok) {
+		if err == nil {
+			err = errors.New("状态命令报告未登录")
+		}
+		return "", fmt.Errorf("登录命令已结束，但登录状态检查未通过：%v\n请重新执行 /%s。", err, c.Name())
 	}
 	return "登录成功，可直接继续对话。", nil
 }

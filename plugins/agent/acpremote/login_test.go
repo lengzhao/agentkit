@@ -242,14 +242,14 @@ func findLoginCommand(rt *Runtime) agentkit.Command {
 
 func TestCommandsIncludeLoginWhenConfigured(t *testing.T) {
 	t.Parallel()
-	rt := testLoginRuntime(t, Config{ID: "Codex", Command: []string{"x"}, LoginCommand: []string{"/bin/true"}}, capsandbox.Disabled())
+	rt := testLoginRuntime(t, Config{ID: "Codex", Command: []string{"x"}, Login: LoginConfig{Command: []string{"/bin/true"}}}, capsandbox.Disabled())
 	cmd := findLoginCommand(rt)
 	if cmd == nil || cmd.Name() != "acp-codex-login" {
 		t.Fatalf("login command = %v", cmd)
 	}
 	plain := testLoginRuntime(t, Config{ID: "Codex", Command: []string{"x"}}, capsandbox.Disabled())
 	if len(plain.Commands()) != 1 || findLoginCommand(plain) != nil {
-		t.Fatal("login command contributed without loginCommand")
+		t.Fatal("login command contributed without login.command")
 	}
 }
 
@@ -258,7 +258,7 @@ func TestLoginCommandUsesSandboxAndEnv(t *testing.T) {
 	script := loginScript(t, `echo https://auth.openai.com/z; echo "home=$CODEX_HOME"; sleep 30`).Args[1]
 	rec := &agenttest.RecordingSandbox{WrappedArgv: []string{"/bin/sh", script}}
 	login := []string{"codex", "login", "--device-auth"}
-	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, LoginCommand: login, Env: map[string]string{"CODEX_HOME": "/h"}}, rec)
+	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, Login: LoginConfig{Command: login}, Env: map[string]string{"CODEX_HOME": "/h"}}, rec)
 	cmd := findLoginCommand(rt)
 	out, err := cmd.CommandExec(context.Background(), "")
 	if err != nil {
@@ -288,7 +288,7 @@ func TestLoginCommandUsesSandboxAndEnv(t *testing.T) {
 
 func TestLoginCommandStatusWithoutLogin(t *testing.T) {
 	t.Parallel()
-	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, LoginCommand: []string{"/bin/true"}}, capsandbox.Disabled())
+	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, Login: LoginConfig{Command: []string{"/bin/true"}}}, capsandbox.Disabled())
 	out, err := findLoginCommand(rt).CommandExec(adminCtx(), "status")
 	if err != nil || !strings.Contains(out, "没有进行中的登录") {
 		t.Fatalf("out=%q err=%v", out, err)
@@ -297,7 +297,7 @@ func TestLoginCommandStatusWithoutLogin(t *testing.T) {
 
 func TestLoginCommandMissingCLI(t *testing.T) {
 	t.Parallel()
-	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, LoginCommand: []string{"/nonexistent/codex"}}, capsandbox.Disabled())
+	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, Login: LoginConfig{Command: []string{"/nonexistent/codex"}}}, capsandbox.Disabled())
 	_, err := findLoginCommand(rt).CommandExec(adminCtx(), "")
 	if err == nil || !strings.Contains(err.Error(), "loginCommand") {
 		t.Fatalf("err = %v", err)
@@ -306,7 +306,7 @@ func TestLoginCommandMissingCLI(t *testing.T) {
 
 func TestLoginCommandUnknownArgs(t *testing.T) {
 	t.Parallel()
-	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, LoginCommand: []string{"/bin/true"}}, capsandbox.Disabled())
+	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, Login: LoginConfig{Command: []string{"/bin/true"}}}, capsandbox.Disabled())
 	_, err := findLoginCommand(rt).CommandExec(adminCtx(), "foo")
 	if err == nil || !strings.Contains(err.Error(), "status") {
 		t.Fatalf("err = %v", err)
@@ -315,7 +315,7 @@ func TestLoginCommandUnknownArgs(t *testing.T) {
 
 func TestLoginCommandSanitizer(t *testing.T) {
 	t.Parallel()
-	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, LoginCommand: []string{"/bin/true"}}, capsandbox.Disabled())
+	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, Login: LoginConfig{Command: []string{"/bin/true"}}}, capsandbox.Disabled())
 	s, ok := findLoginCommand(rt).(agentkit.CommandLogSanitizer)
 	if !ok {
 		t.Fatal("login command does not sanitize args")
@@ -343,7 +343,7 @@ func TestLoginCommandReportsEarlyFailure(t *testing.T) {
 	t.Parallel()
 	script := loginScript(t, "echo 'bwrap: execvp codex: No such file or directory'; exit 1").Args[1]
 	rec := &agenttest.RecordingSandbox{WrappedArgv: []string{"/bin/sh", script}}
-	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, LoginCommand: []string{"codex", "login"}}, rec)
+	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, Login: LoginConfig{Command: []string{"codex", "login"}}}, rec)
 	out, err := findLoginCommand(rt).CommandExec(context.Background(), "")
 	if err == nil {
 		t.Fatalf("early failure reported as success: %q", out)
@@ -361,7 +361,7 @@ func adminCtx() context.Context {
 
 func TestLoginCommandRequiresAdminWithoutSandbox(t *testing.T) {
 	t.Parallel()
-	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, LoginCommand: []string{"/bin/true"}}, capsandbox.Disabled())
+	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, Login: LoginConfig{Command: []string{"/bin/true"}}}, capsandbox.Disabled())
 	for _, args := range []string{"", "status"} {
 		_, err := findLoginCommand(rt).CommandExec(context.Background(), args)
 		if err == nil || !strings.Contains(err.Error(), "仅管理员") {
@@ -400,10 +400,10 @@ exit 3`).Args[1]
 func TestLoginCommandSubmitsPastedCode(t *testing.T) {
 	t.Parallel()
 	const code = "abcd1234#state99"
-	rt := testLoginRuntime(t, Config{ID: "claude", Command: []string{"x"}, LoginCommand: pastedCodeLogin(t, code)}, capsandbox.Disabled())
+	rt := testLoginRuntime(t, Config{ID: "claude", Command: []string{"x"}, Login: LoginConfig{Command: pastedCodeLogin(t, code), Input: LoginInputStdin}}, capsandbox.Disabled())
 	cmd := findLoginCommand(rt)
 	out, err := cmd.CommandExec(adminCtx(), "")
-	if err != nil || !strings.Contains(out, "claude.ai/oauth/authorize") || !strings.Contains(out, "/acp-claude-login <授权码>") {
+	if err != nil || !strings.Contains(out, "claude.ai/oauth/authorize") || !strings.Contains(out, "/acp-claude-login <授权页面显示的授权码>") {
 		t.Fatalf("start: out=%q err=%v", out, err)
 	}
 	out, err = cmd.CommandExec(adminCtx(), code)
@@ -423,7 +423,7 @@ func TestLoginCommandSubmitsPastedCode(t *testing.T) {
 
 func TestLoginCommandReportsRejectedCode(t *testing.T) {
 	t.Parallel()
-	rt := testLoginRuntime(t, Config{ID: "claude", Command: []string{"x"}, LoginCommand: pastedCodeLogin(t, "right-code")}, capsandbox.Disabled())
+	rt := testLoginRuntime(t, Config{ID: "claude", Command: []string{"x"}, Login: LoginConfig{Command: pastedCodeLogin(t, "right-code"), Input: LoginInputStdin}}, capsandbox.Disabled())
 	cmd := findLoginCommand(rt)
 	if _, err := cmd.CommandExec(adminCtx(), ""); err != nil {
 		t.Fatal(err)
@@ -439,7 +439,7 @@ func TestLoginCommandReportsRejectedCode(t *testing.T) {
 
 func TestLoginCommandSubmitNeedsRunningLogin(t *testing.T) {
 	t.Parallel()
-	rt := testLoginRuntime(t, Config{ID: "claude", Command: []string{"x"}, LoginCommand: []string{"/bin/true"}}, capsandbox.Disabled())
+	rt := testLoginRuntime(t, Config{ID: "claude", Command: []string{"x"}, Login: LoginConfig{Command: []string{"/bin/true"}, Input: LoginInputStdin}}, capsandbox.Disabled())
 	_, err := findLoginCommand(rt).CommandExec(adminCtx(), "abcd1234")
 	if err == nil || !strings.Contains(err.Error(), "先执行 /acp-claude-login") {
 		t.Fatalf("err = %v", err)
@@ -460,5 +460,75 @@ func TestLoginSubmitStillRunning(t *testing.T) {
 	_, _, exited, err := m.Submit(context.Background(), "k", "abcd1234")
 	if err != nil || exited {
 		t.Fatalf("exited=%v err=%v", exited, err)
+	}
+}
+
+func TestLoginCommandDeviceFlowRejectsCode(t *testing.T) {
+	t.Parallel()
+	rt := testLoginRuntime(t, Config{ID: "codex", Command: []string{"x"}, Login: LoginConfig{Command: []string{"/bin/true"}}}, capsandbox.Disabled())
+	_, err := findLoginCommand(rt).CommandExec(adminCtx(), "abcd1234")
+	if err == nil || !strings.Contains(err.Error(), "不需要提交授权码") || strings.Contains(err.Error(), "<授权码>") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestLoginCommandStatusCommandVerifies(t *testing.T) {
+	t.Parallel()
+	loggedIn := filepath.Join(t.TempDir(), "signed-in")
+	status := []string{"/bin/sh", "-c", "test -f " + loggedIn}
+	login := pastedCodeLogin(t, "abcd1234")
+	rt := testLoginRuntime(t, Config{ID: "claude", Command: []string{"x"},
+		Login: LoginConfig{Command: login, Input: LoginInputStdin, StatusCommand: status}}, capsandbox.Disabled())
+	cmd := findLoginCommand(rt)
+	out, err := cmd.CommandExec(adminCtx(), "status")
+	if err != nil || !strings.Contains(out, "登录状态：未登录") {
+		t.Fatalf("status before: out=%q err=%v", out, err)
+	}
+	if _, err := cmd.CommandExec(adminCtx(), ""); err != nil {
+		t.Fatal(err)
+	}
+	// The CLI exits 0 but the status command still reports signed out.
+	if _, err := cmd.CommandExec(adminCtx(), "abcd1234"); err == nil || !strings.Contains(err.Error(), "状态检查未通过") {
+		t.Fatalf("submit err = %v", err)
+	}
+	if err := os.WriteFile(loggedIn, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = cmd.CommandExec(adminCtx(), "status")
+	if err != nil || !strings.Contains(out, "登录状态：已登录") {
+		t.Fatalf("status after: out=%q err=%v", out, err)
+	}
+}
+
+func TestLoginConfigValidate(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		cfg  Config
+		want string
+	}{
+		"device":      {Config{Command: []string{"x"}, Login: LoginConfig{Command: []string{"y"}}}, ""},
+		"stdin":       {Config{Command: []string{"x"}, Login: LoginConfig{Command: []string{"y"}, Input: "stdin", Timeout: "10m"}}, ""},
+		"bad input":   {Config{Command: []string{"x"}, Login: LoginConfig{Command: []string{"y"}, Input: "tty"}}, "login.input"},
+		"bad timeout": {Config{Command: []string{"x"}, Login: LoginConfig{Command: []string{"y"}, Timeout: "soon"}}, "login.timeout"},
+		"no command":  {Config{Command: []string{"x"}, Login: LoginConfig{Input: "stdin"}}, "login requires command"},
+	} {
+		err := tc.cfg.Validate()
+		if (tc.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
+		}
+	}
+	if got := (LoginConfig{Timeout: "10m"}).timeout(); got != 10*time.Minute {
+		t.Fatalf("timeout = %v", got)
+	}
+	if got := (LoginConfig{}).timeout(); got != loginTimeout {
+		t.Fatalf("default timeout = %v", got)
+	}
+}
+
+func TestRedactLoginCodePieces(t *testing.T) {
+	t.Parallel()
+	out := redactLoginCode("got abcdefgh1234#statexyz99 and abcdefgh1234 then statexyz99 / ab", "abcdefgh1234#statexyz99")
+	if strings.Contains(out, "abcdefgh1234") || strings.Contains(out, "statexyz99") || !strings.Contains(out, "ab") {
+		t.Fatalf("out = %q", out)
 	}
 }

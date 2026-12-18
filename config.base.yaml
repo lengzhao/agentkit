@@ -317,7 +317,8 @@ agent.codex.default:
     cwd: work
     releaseSubprocessAfterTurn: true
     authHint: "Codex ACP 认证失败。可执行 /acp-codex-login 远程登录，或配置 CODEX_API_KEY / OPENAI_API_KEY。"
-    loginCommand: [npx, -y, "@openai/codex", login, --device-auth]
+    login:
+      command: [npx, -y, "@openai/codex", login, --device-auth]
     env:
       CODEX_API_KEY: ${var:CODEX_API_KEY:-}
       OPENAI_API_KEY: ${var:OPENAI_API_KEY:-}
