@@ -406,9 +406,14 @@ func (a *Runtime) loginVerified(ctx context.Context) (configured, ok bool, err e
 	if err != nil {
 		return true, false, err
 	}
+	account, err := a.cfg.Account.accountFor(ctx)
+	if err != nil {
+		return true, false, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, loginStatusWait)
 	defer cancel()
-	cmd, err := buildACPCmd(ctx, ctx, a.sandbox, cwd, a.cfg.Login.StatusCommand, a.loginEnv())
+	cmdCtx, env := account.apply(ctx, a.loginEnv())
+	cmd, err := buildACPCmd(cmdCtx, cmdCtx, a.sandbox, cwd, a.cfg.Login.StatusCommand, env)
 	if err != nil {
 		return true, false, err
 	}
@@ -445,10 +450,19 @@ func (c loginCommand) CommandExec(ctx context.Context, args string) (string, err
 	if err != nil {
 		return "", err
 	}
+	account, err := a.cfg.Account.accountFor(ctx)
+	if err != nil {
+		return "", err
+	}
+	if account.ref != "" {
+		// One pending login per account (any tenant may sign it in).
+		key = "account:" + account.ref
+	}
 	// Without a sandbox every user shares the service account's credentials,
 	// so only an admin may replace them or see the pending one-time code
-	// (status); a sandbox gives each tenant its own.
-	if !a.sandbox.Enabled() && !command.IsAdmin(ctx) {
+	// (status); a sandbox gives each tenant its own, and a hosted account
+	// directory belongs to that account only.
+	if account.ref == "" && !a.sandbox.Enabled() && !command.IsAdmin(ctx) {
 		return "", fmt.Errorf("未启用沙箱时登录会替换所有用户共用的凭据，仅管理员可执行 /%s；请在 commands 配置 admins", c.Name())
 	}
 	switch strings.TrimSpace(args) {
@@ -471,7 +485,8 @@ func (c loginCommand) CommandExec(ctx context.Context, args string) (string, err
 	if err != nil {
 		return "", err
 	}
-	cmd, err := buildACPCmd(ctx, a.processCtx, a.sandbox, cwd, a.cfg.Login.Command, a.loginEnv())
+	cmdCtx, env := account.apply(ctx, a.loginEnv())
+	cmd, err := buildACPCmd(cmdCtx, a.processCtx, a.sandbox, cwd, a.cfg.Login.Command, env)
 	if err != nil {
 		return "", err
 	}

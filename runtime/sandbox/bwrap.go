@@ -23,7 +23,7 @@ func (s *Sandbox) WrapArgv(ctx context.Context, workDir string, inner []string) 
 	if !s.on {
 		return inner, nil
 	}
-	v, err := s.render(ctx)
+	v, err := s.renderCall(ctx)
 	if err != nil {
 		return nil, err
 	}

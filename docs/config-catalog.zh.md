@@ -52,6 +52,7 @@
 | `clientVersion` | `string` | `0.1.0` | ClientVersion is sent in initialize; defaults to "0.1.0". |
 | `authHint` | `string` | — | AuthHint overrides the user-facing guidance when ACP requires authentication, during connection, session creation, or a prompt. Secret values are never included. |
 | `login` | `acpremote.LoginConfig` | — | Login, when its command is set, contributes /acp-<id>-login. |
+| `account` | `acpremote.AccountConfig` | — | Account binds turns that name an account (metadata) to its hosted directory; login and status then act on that account. |
 | `pool` | `acpremote.PoolConfig` | — | Pool chooses the connection-lifetime policy. Defaults to ttl: connections stay warm (a cold CLI start costs seconds) but idle ones are reclaimed and the cache is capped. Hosts that mint a new session id per turn - a stateless scheduler - should set strategy none so nothing is cached at all. |
 
 | deps 字段 | 类型 | 说明 |
