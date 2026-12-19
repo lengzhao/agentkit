@@ -51,6 +51,9 @@ type Config struct {
 	AuthHint string `json:"authHint,omitempty"`
 	// Login, when its command is set, contributes /acp-<id>-login.
 	Login LoginConfig `json:"login,omitempty"`
+	// Account binds turns that name an account (metadata) to its hosted
+	// directory; login and status then act on that account.
+	Account AccountConfig `json:"account,omitempty"`
 	// Pool chooses the connection-lifetime policy. Defaults to ttl: connections
 	// stay warm (a cold CLI start costs seconds) but idle ones are reclaimed and
 	// the cache is capped. Hosts that mint a new session id per turn - a
@@ -163,6 +166,9 @@ func (c *Config) Validate() error {
 	case LoginInputNone, LoginInputStdin:
 	default:
 		return fmt.Errorf("agent/acp-remote login.input %q: want empty or %q", login.Input, LoginInputStdin)
+	}
+	if err := c.Account.validate(); err != nil {
+		return err
 	}
 	if t := strings.TrimSpace(login.Timeout); t != "" {
 		if d, err := time.ParseDuration(t); err != nil || d <= 0 {

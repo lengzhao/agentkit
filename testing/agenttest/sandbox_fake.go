@@ -12,6 +12,8 @@ import (
 type SandboxWrapCall struct {
 	Cwd   string
 	Inner []string
+	// Binds are the per-call binds carried by ctx (capsandbox.WithBinds).
+	Binds []capsandbox.Bind
 }
 
 // RecordingSandbox implements capsandbox.Service and records WrapArgv calls.
@@ -28,12 +30,13 @@ type RecordingSandbox struct {
 
 func (r *RecordingSandbox) Enabled() bool { return true }
 
-func (r *RecordingSandbox) WrapArgv(_ context.Context, cwd string, inner []string) ([]string, error) {
+func (r *RecordingSandbox) WrapArgv(ctx context.Context, cwd string, inner []string) ([]string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.Calls = append(r.Calls, SandboxWrapCall{
 		Cwd:   cwd,
 		Inner: slices.Clone(inner),
+		Binds: slices.Clone(capsandbox.BindsFromContext(ctx)),
 	})
 	if r.WrapErr != nil {
 		return nil, r.WrapErr

@@ -29,7 +29,7 @@ func (s *Sandbox) CheckRead(ctx context.Context, path string) error {
 	if !s.on {
 		return nil
 	}
-	v, err := s.render(ctx)
+	v, err := s.renderCall(ctx)
 	if err != nil {
 		return err
 	}
@@ -87,7 +87,7 @@ func (s *Sandbox) CheckWrite(ctx context.Context, path string) error {
 	if !s.on {
 		return nil
 	}
-	v, err := s.render(ctx)
+	v, err := s.renderCall(ctx)
 	if err != nil {
 		return err
 	}
