@@ -10,12 +10,8 @@
 #   1. 在 Taskloom 用 taskloom-admin -mode enroll-agent 签发该 Agent 的凭据；
 #   2. export TASKLOOM_AUTHORIZATION="Bearer <secret>"
 #      export TASKLOOM_API_URL=http://<taskloom>/v1   # 默认 http://127.0.0.1:8899/v1
-#   3. 在 ~/.agentkit/mcp.json 写入 Taskloom MCP 服务（同一凭据，前缀 taskloom__）：
-#      {"mcpServers":{"taskloom":{"transport":"streamable-http",
-#        "url":"http://<taskloom>/v1/mcp",
-#        "headers":{"Authorization":"Bearer <secret>"},
-#        "prefix":"taskloom__","timeoutSeconds":60}}}
-#   4. go run ./cmd/agent -config presets/taskloom.yaml
+#   3. go run ./cmd/agent -config presets/taskloom.yaml
+# Taskloom MCP 使用来源平台的 baseUrl/mcp 和同一环境变量。多账号见 docs/taskloom-mcp.zh.md。
 # 模型默认用 L0 的 deepseek-v4-flash（DEEPSEEK_API_KEY），可在自己的 overlay 覆盖
 # agent.taskloom.config.model 与 llm.*。
 #
@@ -185,3 +181,7 @@ approval.taskloom:
   use: approval/auto-allow
   config:
     reason: "auto-allowed: taskloom executor"
+
+mcp.default:
+  deps:
+    sessionMCP: platform.default

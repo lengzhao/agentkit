@@ -3,6 +3,7 @@ package sessionmcptools
 import (
 	"context"
 	"errors"
+	"net/http"
 	"testing"
 	"time"
 
@@ -46,7 +47,10 @@ func runtimeClient(t *testing.T, ctx context.Context, p capacp.SessionMCPProvide
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := mcpclient.NewStreamableHttpClient(specs[0].HTTP.URL, transport.WithHTTPHeaders(specs[0].HTTP.Headers))
+	// Own the test transport so idle connections are closed before provider shutdown.
+	httpClient := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(httpClient.CloseIdleConnections)
+	c, err := mcpclient.NewStreamableHttpClient(specs[0].HTTP.URL, transport.WithHTTPHeaders(specs[0].HTTP.Headers), transport.WithHTTPBasicClient(httpClient))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,18 +79,29 @@ func runtimeCall(t *testing.T, ctx context.Context, c *mcpclient.Client, name st
 func TestRuntimeTurnDisclosureAndIsolation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	p, err := New(Config{}, Deps{Runtime: testRuntime{}})
+	turn := func(id string) context.Context {
+		return rctx.WithRoute(runtimeContext(ctx, id), agentkit.RouteRef{Platform: "example", Instance: id})
+	}
+	base := testRuntime{}
+	rt := functionRuntime{visible: base.Visible, execute: func(ctx context.Context, call agentkit.ToolCall) (agentkit.ToolResult, error) {
+		route := rctx.RouteRefFromContext(ctx)
+		if route.Platform != "example" || route.Instance != string(rctx.SessionIDFromContext(ctx)) {
+			return agentkit.ToolResult{}, errors.New("wrong platform route")
+		}
+		return base.Execute(ctx, call)
+	}}
+	p, err := New(Config{}, Deps{Runtime: rt})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { closeProvider(t, p) })
 	lifecycle := p.(capacp.SessionMCPTurnProvider)
-	a, endA, err := lifecycle.BeginMCPTurn(runtimeContext(ctx, "a"))
+	a, endA, err := lifecycle.BeginMCPTurn(turn("a"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer endA()
-	b, endB, err := lifecycle.BeginMCPTurn(runtimeContext(ctx, "b"))
+	b, endB, err := lifecycle.BeginMCPTurn(turn("b"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +127,7 @@ func TestRuntimeTurnDisclosureAndIsolation(t *testing.T) {
 	if out := runtimeCall(t, ctx, ca, "target"); !out.IsError {
 		t.Fatal("ended turn executed")
 	}
-	_, endNext, err := lifecycle.BeginMCPTurn(runtimeContext(ctx, "a"))
+	_, endNext, err := lifecycle.BeginMCPTurn(turn("a"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +136,7 @@ func TestRuntimeTurnDisclosureAndIsolation(t *testing.T) {
 	if err != nil || len(list.Tools) != 1 {
 		t.Fatalf("turn reset: %+v %v", list, err)
 	}
-	if _, _, err = lifecycle.BeginMCPTurn(runtimeContext(ctx, "a")); err == nil {
+	if _, _, err = lifecycle.BeginMCPTurn(turn("a")); err == nil {
 		t.Fatal("overlapping turns accepted")
 	}
 }

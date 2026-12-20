@@ -6,12 +6,17 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"reflect"
 	"strconv"
+	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/lengzhao/agentkit"
+	capacp "github.com/lengzhao/agentkit/cap/acp"
 	"github.com/lengzhao/agentkit/runtime/platform/common"
 	"github.com/lengzhao/agentkit/runtime/rctx"
+	"github.com/lengzhao/pluginkit/build"
 )
 
 type Config struct{}
@@ -46,15 +51,63 @@ func New(cfg Config, deps Deps) (agentkit.Platform, error) {
 	if err != nil {
 		return nil, err
 	}
-	active := make(map[string]bool, len(platforms))
-	for id := range platforms {
-		active[id] = true
+	m := &Platform{inbox: make(chan incoming, len(platforms))}
+	m.setPlatforms(platforms)
+	return m, nil
+}
+
+// SetContributions runs before startup. Match only injected leaves, never
+// contribution order: PluginKit may prune or reorder dependencies.
+func (m *Platform) SetContributions(instances []build.TypedInstance[agentkit.Platform]) error {
+	names := make(map[agentkit.Platform]string, len(instances))
+	for _, inst := range instances {
+		if inst.Value == nil || !reflect.ValueOf(inst.Value).Comparable() {
+			continue
+		}
+		if _, exists := names[inst.Value]; exists {
+			names[inst.Value] = ""
+			continue
+		}
+		names[inst.Value] = inst.ID
 	}
-	return &Platform{
-		platforms: platforms,
-		inbox:     make(chan incoming, len(platforms)),
-		active:    active,
-	}, nil
+	platforms := make(map[string]agentkit.Platform, len(m.platforms))
+	for fallback, leaf := range m.platforms {
+		if !reflect.ValueOf(leaf).Comparable() {
+			return fmt.Errorf("multiplex: cannot identify platform %q", fallback)
+		}
+		name, ok := names[leaf]
+		if !ok {
+			return fmt.Errorf("multiplex: no PluginKit instance for %q", fallback)
+		}
+		if name == "" {
+			return fmt.Errorf("multiplex: ambiguous PluginKit instance for %q", fallback)
+		}
+		id := strings.TrimPrefix(name, "platform.")
+		// Anonymous inline dependencies have positional graph paths, not stable names.
+		if strings.Contains(name, "[") {
+			id = fallback
+		}
+		if id == "" || strings.ContainsAny(id, `:/\`) || strings.ContainsFunc(id, unicode.IsSpace) {
+			return fmt.Errorf("multiplex: invalid platform instance %q", name)
+		}
+		if _, exists := platforms[id]; exists {
+			return fmt.Errorf("multiplex: duplicate platform instance %q", id)
+		}
+		platforms[id] = leaf
+	}
+	m.setPlatforms(platforms)
+	return nil
+}
+
+func (m *Platform) setPlatforms(platforms map[string]agentkit.Platform) {
+	m.platforms = platforms
+	m.active = make(map[string]bool, len(platforms))
+	for id, leaf := range platforms {
+		m.active[id] = true
+		if setter, ok := leaf.(agentkit.PlatformInstanceSetter); ok {
+			setter.SetPlatformInstance(id)
+		}
+	}
 }
 
 func assignPlatformIDs(platforms []agentkit.Platform) (map[string]agentkit.Platform, error) {
@@ -70,9 +123,6 @@ func assignPlatformIDs(platforms []agentkit.Platform) (map[string]agentkit.Platf
 		}
 		id := uniquePlatformKey(base, i, used)
 		used[id] = struct{}{}
-		if setter, ok := p.(agentkit.PlatformInstanceSetter); ok {
-			setter.SetPlatformInstance(id)
-		}
 		out[id] = p
 	}
 	return out, nil
@@ -196,4 +246,21 @@ func (m *Platform) allInactive() bool {
 		}
 	}
 	return true
+}
+
+// SessionMCPServers delegates to the leaf that owns the current turn.
+func (m *Platform) SessionMCPServers(ctx context.Context) ([]capacp.SessionMCPServer, error) {
+	route := rctx.RouteRefFromContext(ctx)
+	if route.Platform == "" && route.Instance == "" {
+		return nil, nil
+	}
+	leaf, ok := m.platforms[route.DestinationID()]
+	if !ok || leaf.(agentkit.PlatformIdentifier).PlatformID() != route.Platform {
+		return nil, fmt.Errorf("multiplex: invalid MCP source route")
+	}
+	provider, ok := leaf.(capacp.SessionMCPProvider)
+	if !ok {
+		return nil, nil
+	}
+	return provider.SessionMCPServers(ctx)
 }

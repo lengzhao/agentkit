@@ -172,7 +172,22 @@ func agentSessionStore(ag agentkit.Agent) agentkit.SessionStore {
 	return src.SessionStore()
 }
 
+// BindPlatformInstances connects platform aggregators to their named leaves
+// before any initializer, schedule or receive loop can use their routes.
+func BindPlatformInstances(result *build.Result) error {
+	instances := build.CollectInstances[agentkit.Platform](result)
+	for _, collector := range build.Collect[build.ContributionsSetter[build.TypedInstance[agentkit.Platform]]](result) {
+		if err := collector.SetContributions(instances); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r *Root) Run(ctx context.Context, result *build.Result) error {
+	if err := BindPlatformInstances(result); err != nil {
+		return err
+	}
 	if err := attachCommands(result); err != nil {
 		return err
 	}

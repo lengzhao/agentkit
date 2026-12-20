@@ -169,6 +169,7 @@ mcp.default:
     deps:
         credentials: credentials.integrations
         fs: filesystem.local.state
+        sessionMCP: platform.default
         telemetry: telemetry.toolkit
     use: tool/mcp
 platform.default:
