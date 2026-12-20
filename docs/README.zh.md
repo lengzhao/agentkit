@@ -36,6 +36,12 @@ Preset 用法见 [presets/README.zh.md](../presets/README.zh.md)（[English](../
 
 工作目录与附件：[工作目录作用域与入站附件](guides/workspace-scopes.zh.md)。
 
+实时交互：[豆包实时语音与视频接入（调研与设计草案）](guides/doubao-realtime.zh.md)。
+
+具体方案：[实时语音接口与插件装配设计](superpowers/specs/2026-12-10-realtime-voice-design.md)。
+
+实施规划：[实时语音开发顺序与验收标准](superpowers/plans/2026-12-10-realtime-voice.md)。
+
 ## 快速开始
 
 ```sh
