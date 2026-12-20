@@ -317,8 +317,8 @@ func (p *Platform) restore(ctx context.Context, v viewer) (bool, error) {
 	if err := os.MkdirAll(p.cfg.StateDir, 0700); err != nil {
 		return false, err
 	}
-	scope := sha256.Sum256([]byte(p.api.base + "\x00" + p.PlatformInstance() + "\x00" + v.Tenant + "\x00" + v.Subject))
-	path := filepath.Join(p.cfg.StateDir, fmt.Sprintf("%x.json", scope[:16]))
+	scope := p.accountScope(v)
+	path := filepath.Join(p.cfg.StateDir, scope+".json")
 	b, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		p.journal = path
@@ -365,4 +365,11 @@ func (p *Platform) restore(ctx context.Context, v viewer) (bool, error) {
 	p.journal = path
 	p.cursor = page.Cursor
 	return true, p.persist()
+}
+
+// Reuse the recovery namespace for sessions. Credential rotation for the same
+// subject preserves history, reassigning the installation to another does not.
+func (p *Platform) accountScope(v viewer) string {
+	scope := sha256.Sum256([]byte(p.api.base + "\x00" + p.PlatformInstance() + "\x00" + v.Tenant + "\x00" + v.Subject))
+	return fmt.Sprintf("%x", scope[:16])
 }

@@ -41,7 +41,7 @@ func TestIntegrationTaskloomMCPAccounts(t *testing.T) {
 		id := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		switch r.URL.Path {
 		case "/v1/me":
-			fmt.Fprintf(w, `{"Tenant":"test","Subject":%q,"Kind":"agent"}`, id)
+			fmt.Fprintf(w, `{"Tenant":"test","Subject":%q,"Kind":"agent","Prompt":%q}`, id, "role-"+id)
 		case "/v1/changes":
 			fmt.Fprint(w, `{"Cursor":"1"}`)
 		case "/v1/tasks":
@@ -104,6 +104,10 @@ func TestIntegrationTaskloomMCPAccounts(t *testing.T) {
 			t.Fatalf("wrong source: %+v", ev)
 		}
 
+		text := ev.Message.Content[0].Text
+		if strings.Count(text, "role-") != 1 || !strings.Contains(text, "role-"+id+"\n") {
+			t.Fatal("missing or mixed role for", id)
+		}
 		env := rctx.ResolveEnvelope(ev, rctx.DefaultRoutePolicy(agentkit.SessionScopeChannel))
 		if seen[env.Conversation] || env.Conversation == "" {
 			t.Fatal("shared conversation", env.Conversation)

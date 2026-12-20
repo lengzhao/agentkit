@@ -37,7 +37,10 @@ var errAuth = errors.New("taskloom credential rejected")
 // resynchronizes from the task list.
 var errBadCursor = errors.New("taskloom change cursor rejected")
 
-type viewer struct{ Tenant, Subject, Kind string }
+type viewer struct {
+	Tenant, Subject, Kind, Prompt string
+	PromptVersion                 int64
+}
 
 type change struct {
 	TaskID, Kind, Action, Reason string
