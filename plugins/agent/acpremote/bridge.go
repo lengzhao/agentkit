@@ -71,7 +71,7 @@ type bridge struct {
 
 type subprocess struct {
 	cwd               string
-	account           string // account ref the CLI was started with ("" = none)
+	scope             string
 	epoch             string
 	cmd               *exec.Cmd
 	conn              *acp.ClientSideConnection
@@ -243,7 +243,11 @@ func (b *bridge) ensureSession(ctx context.Context, sessionID agentkit.SessionID
 		return "", err
 	}
 	execution, _ := rctx.ExecutionFromContext(ctx)
-	if proc := b.proc.Load(); !replay && b.currentTurn() != nil && (proc == nil || proc.cwd != cwd || proc.epoch != execution.Epoch) {
+	scope, err := b.cfg.processScope(ctx)
+	if err != nil {
+		return "", err
+	}
+	if proc := b.proc.Load(); !replay && b.currentTurn() != nil && (proc == nil || proc.scope != scope || proc.cwd != cwd || proc.epoch != execution.Epoch) {
 		return "", fmt.Errorf("execution context change applies after the active turn completes")
 	}
 	proc, err := b.ensureConn(ctx)
@@ -279,7 +283,7 @@ func (b *bridge) ensureSession(ctx context.Context, sessionID agentkit.SessionID
 
 	if bind, ok, err := loadACPSessionBind(ctx, b.fs, bindPath); err != nil {
 		return "", err
-	} else if ok && bind.Cwd == cwd && bind.ContextEpoch == execution.Epoch {
+	} else if ok && bind.ProcessScope == proc.scope && bind.Cwd == cwd && bind.ContextEpoch == execution.Epoch {
 		restorer := b.sessionRestore
 		if restorer == nil {
 			restorer = acpclient.NewRestorer(acpclient.StrategyResume)
@@ -326,6 +330,7 @@ func (b *bridge) ensureSession(ctx context.Context, sessionID agentkit.SessionID
 		ACPSessionID: resp.SessionId,
 		Cwd:          cwd,
 		ContextEpoch: execution.Epoch,
+		ProcessScope: proc.scope,
 	}); err != nil {
 		slog.Debug("acp-remote: save session bind failed", "err", err)
 	}

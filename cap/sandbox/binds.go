@@ -4,10 +4,11 @@ import "context"
 
 // Bind is an extra host path made visible to one call's sandbox view, on top
 // of the configured view (e.g. the account directory a single turn uses).
-// Path is a host absolute path, mounted at the same path inside the sandbox.
+// Path is a host absolute path, mounted at Target (default: same path).
 // Masks (hidePaths, secret files) still win over a Bind.
 type Bind struct {
 	Path     string
+	Target   string
 	Writable bool
 }
 

@@ -187,7 +187,7 @@ type Sandbox struct {
 	// drop them on exit). Shared by all tenants, always empty, no isolation
 	// concern. Lazily created under the data root (so host /tmp cleanup
 	// policies cannot delete the mask source).
-	roMaskDir  string
+	roMaskDir string
 	// roMaskFile is a shared empty regular file ro-bound onto masked files.
 	// /dev/null cannot be used: filesystems mounted inside a user namespace
 	// are forced nodev, so opening a bound device node fails with EACCES
@@ -393,6 +393,8 @@ func (s *Sandbox) renderCall(ctx context.Context) (*view, error) {
 	cp := *v
 	cp.roBinds = append([]string(nil), v.roBinds...)
 	cp.rwBinds = append([]string(nil), v.rwBinds...)
+	cp.roMaps = append([]pathMap(nil), v.roMaps...)
+	cp.rwMaps = append([]pathMap(nil), v.rwMaps...)
 	for _, b := range binds {
 		if !filepath.IsAbs(b.Path) {
 			return nil, fmt.Errorf("sandbox: bind %q is not an absolute path", b.Path)
@@ -405,6 +407,32 @@ func (s *Sandbox) renderCall(ctx context.Context) (*view, error) {
 			if within(p, h) || within(h, p) {
 				return nil, fmt.Errorf("sandbox: bind %q overlaps masked path %q", b.Path, h)
 			}
+		}
+		if dst := b.Target; dst != "" && dst != p {
+			if !filepath.IsAbs(dst) || filepath.Clean(dst) != dst || dst == "/" {
+				return nil, fmt.Errorf("sandbox: invalid bind target %q", dst)
+			}
+			for _, masks := range [][]string{v.hidePaths, v.secretPaths} {
+				for _, h := range masks {
+					if within(dst, h) || within(h, dst) || within(p, h) || within(h, p) {
+						return nil, fmt.Errorf("sandbox: bind overlaps mask %q", h)
+					}
+				}
+			}
+			for _, maps := range [][]pathMap{cp.roMaps, cp.rwMaps} {
+				for _, m := range maps {
+					if within(dst, m.dst) || within(m.dst, dst) {
+						return nil, fmt.Errorf("sandbox: overlapping bind target %q", dst)
+					}
+				}
+			}
+			m := pathMap{src: p, dst: dst}
+			if b.Writable {
+				cp.rwMaps = append(cp.rwMaps, m)
+			} else {
+				cp.roMaps = append(cp.roMaps, m)
+			}
+			continue
 		}
 		if b.Writable {
 			cp.rwBinds = append(cp.rwBinds, p)
@@ -562,7 +590,7 @@ func (s *Sandbox) TranslatePath(ctx context.Context, path string) (string, bool)
 	if !s.on {
 		return "", false
 	}
-	v, err := s.render(ctx)
+	v, err := s.renderCall(ctx)
 	if err != nil {
 		return "", false
 	}

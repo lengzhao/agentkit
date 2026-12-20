@@ -72,3 +72,31 @@ func TestPerCallBindsFailClosed(t *testing.T) {
 		}
 	}
 }
+
+func TestCallTarget(t *testing.T) {
+	s, local, _ := newTestSandbox(t)
+	for _, rw := range []bool{false, true} {
+		src, _ := filepath.EvalSymlinks(t.TempDir())
+		t.Run(filepath.Base(src), func(t *testing.T) {
+			t.Parallel()
+			const dst = "/run/agent/config"
+			b := capsandbox.Bind{Path: src, Target: dst, Writable: rw}
+			ctx := capsandbox.WithBinds(context.Background(), b)
+			if _, err := s.WrapArgv(ctx, local, []string{"true"}); err != nil {
+				t.Fatal(err)
+			}
+			if p, ok := s.TranslatePath(ctx, dst+"/auth"); !ok || p != filepath.Join(src, "auth") {
+				t.Fatal(p)
+			}
+			if (s.CheckWrite(ctx, dst+"/auth") == nil) != rw || s.CheckRead(ctx, src) == nil {
+				t.Fatal("unexpected access")
+			}
+			if _, ok := s.TranslatePath(context.Background(), dst); ok {
+				t.Fatal("leaked map")
+			}
+			if _, err := s.WrapArgv(capsandbox.WithBinds(ctx, b), local, []string{"true"}); err == nil {
+				t.Fatal("duplicate")
+			}
+		})
+	}
+}

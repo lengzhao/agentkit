@@ -215,3 +215,18 @@ func TestSysintPerCallBindOnlyThatDirectory(t *testing.T) {
 		t.Fatalf("bind leaked into a call without it, exit=%d out=%q", code, out)
 	}
 }
+
+func TestSysintMappedCall(t *testing.T) {
+	s, local, _ := sysintEnv(t)
+	const dst = "/run/agent/config"
+	for _, value := range []string{"first", "second"} {
+		src := t.TempDir()
+		ctx := capsandbox.WithBinds(context.Background(), capsandbox.Bind{Path: src, Target: dst, Writable: true})
+		if code, out := runSandboxedCtx(t, ctx, s, local, "test ! -e "+src+" && test ! -e "+dst+"/auth && echo "+value+" > "+dst+"/auth"); code != 0 {
+			t.Fatalf("mapped bind: %d %s", code, out)
+		}
+		if b, err := os.ReadFile(filepath.Join(src, "auth")); err != nil || strings.TrimSpace(string(b)) != value {
+			t.Fatalf("write: %q %v", b, err)
+		}
+	}
+}
