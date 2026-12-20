@@ -2,6 +2,7 @@ package feishu
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -134,5 +135,22 @@ func TestEventRoutesHonorExplicitPolicyFilter(t *testing.T) {
 	defer emptyCancel()
 	if _, err := p.inbox.Receive(emptyCtx); err == nil {
 		t.Fatal("explicitly filtered event reached inbox")
+	}
+}
+
+func TestForwardEventAgentSuffix(t *testing.T) {
+	const kind = "minutes.minute.generated_v1"
+	c := Config{AppID: "a", AppSecret: "s", ForwardEventsToAgent: []string{kind}}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	c.ForwardEventsToAgent = []string{"drive.file.created_v1", kind + ":claude"}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "eventRoutes") {
+		t.Fatalf("expected migration hint, got %v", err)
+	}
+	c.ForwardEventsToAgent = nil
+	c.EventRoutes = map[string]common.EventRoute{kind: {AgentID: "claude"}}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
 	}
 }
