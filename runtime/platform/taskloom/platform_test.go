@@ -24,6 +24,7 @@ type fakeTaskloom struct {
 	inbox       []pending
 	commits     map[string][]commitView
 	gone        map[string]bool
+	role        string
 	auth        string
 	floor       int      // cursors below this were cleaned up: 409 resync_required
 	reads       []string // task view requests, path and query
@@ -48,7 +49,7 @@ func (f *fakeTaskloom) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	write := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 	switch {
 	case path == "/me":
-		write(viewer{Tenant: "t", Subject: "bot", Kind: "agent"})
+		write(viewer{Tenant: "t", Subject: "bot", Kind: "agent", Prompt: f.role})
 	case path == "/changes":
 		from := 0
 		if c := r.URL.Query().Get("cursor"); c != "" {
@@ -392,9 +393,19 @@ func TestLongTimelinePagesBackToLastSeen(t *testing.T) {
 }
 
 func TestSessionMCPUsesInboundIdentity(t *testing.T) {
-	p := newTestPlatform(t, newFake())
 	for _, id := range []string{"", "work"} {
+		p := newTestPlatform(t, newFake())
 		p.SetPlatformInstance(id)
+		old := p.event("task", "wake").Envelope.Route
+		if _, err := p.SessionMCPServers(rctx.WithRoute(t.Context(), old)); err == nil {
+			t.Fatal("unverified account")
+		}
+		if err := p.start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.SessionMCPServers(rctx.WithRoute(t.Context(), old)); err == nil {
+			t.Fatal("unscoped session")
+		}
 		route := p.event("task", "wake").Envelope.Route
 		specs, err := p.SessionMCPServers(rctx.WithRoute(context.Background(), route))
 		if err != nil || len(specs) != 1 || specs[0].HTTP == nil {
@@ -408,5 +419,110 @@ func TestSessionMCPUsesInboundIdentity(t *testing.T) {
 		if _, err := p.SessionMCPServers(rctx.WithRoute(context.Background(), route)); err == nil {
 			t.Fatal("accepted another instance")
 		}
+	}
+}
+
+func TestAccountScopedSessions(t *testing.T) {
+	f := newFake()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/me" {
+			tenant, subject, _ := strings.Cut(r.Header.Get("Authorization"), "/")
+			json.NewEncoder(w).Encode(viewer{Tenant: tenant, Subject: subject, Kind: "agent", Prompt: tenant + " " + subject, PromptVersion: 1})
+			return
+		}
+		r.Header.Set("Authorization", f.auth)
+		f.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	cfg := Config{BaseURL: srv.URL + "/v1"}
+	cfg.SetDefaults()
+	makePlatform := func(instance, auth string) *Platform {
+		p := newPlatform(cfg, newClient(cfg.BaseURL, auth, time.Second))
+		p.SetPlatformInstance(instance)
+		if err := p.start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	first := makePlatform("one", "tenant/architect")
+	ev := first.event("same-task", "wake")
+	base := rctx.ResolveEnvelope(ev, rctx.RoutePolicy{})
+	if target, ok := rctx.DecodeSessionRoute(base.Route); !ok || target.ChannelID != "same-task" {
+		t.Fatal("host cannot look up raw task ID")
+	}
+	checkRole := func(p *Platform, env agentkit.TurnEnvelope) {
+		t.Helper()
+		p.routeChange(change{TaskID: "same-task", Action: "ready", Sequence: 1})
+		msg, text := next(t, p, 0)
+		got := strings.ReplaceAll(p.api.authorization, "/", " ")
+		if !strings.HasPrefix(text, "[Taskloom Agent 角色说明]\n"+got+"\n\n[Taskloom]") || rctx.ResolveEnvelope(msg, rctx.RoutePolicy{}).Conversation != env.Conversation {
+			t.Fatal("wrong role or route", text)
+		}
+		p.routeChange(change{TaskID: "same-task", Action: "ready", Sequence: 2})
+		if _, text := next(t, p, 0); text == "" || strings.Contains(text, got) {
+			t.Fatal("duplicate role", text)
+		}
+		got, err := p.readRole(t.Context(), env.Route)
+		if err != nil || got != strings.ReplaceAll(p.api.authorization, "/", " ") {
+			t.Fatalf("incorrect role %q: %v", got, err)
+		}
+	}
+	checkRole(first, base)
+	for _, p := range []*Platform{makePlatform("two", "tenant/dev"), makePlatform("one", "tenant/dev"), makePlatform("one", "other/architect")} {
+		other := rctx.ResolveEnvelope(p.event("same-task", "wake"), rctx.RoutePolicy{})
+		checkRole(p, other)
+		if prompt, err := p.readRole(t.Context(), base.Route); err == nil || prompt != "" {
+			t.Fatal("cross-account prompt")
+		}
+		if base.Conversation == other.Conversation || base.Workspace == other.Workspace || rctx.ActiveEntryKey(base.Route, rctx.RoutePolicy{}, "") == rctx.ActiveEntryKey(other.Route, rctx.RoutePolicy{}, "") {
+			t.Fatal("shared session scope")
+		}
+		if _, err := p.SessionMCPServers(rctx.WithRoute(t.Context(), base.Route)); err == nil {
+			t.Fatal("accepted another identity's route")
+		}
+	}
+	restarted := makePlatform("one", "tenant/architect")
+	if rctx.ResolveEnvelope(restarted.event("same-task", "wake"), rctx.RoutePolicy{}).Conversation != base.Conversation {
+		t.Fatal("restart lost stable session")
+	}
+}
+
+func TestRoleOnDispatchAndRecovery(t *testing.T) {
+	f := newFake()
+	f.role = "old"
+	p := newTestPlatform(t, f)
+	p.cfg.StateDir = t.TempDir()
+	if err := p.start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	p.routeChange(change{TaskID: "A", Action: "ready", Sequence: 1})
+	p.routeChange(change{TaskID: "A", Action: "ready", Sequence: 2})
+	f.set(func() { f.role = "architect"; f.down = true })
+	p.sleep = func(context.Context, time.Duration) error { return context.Canceled }
+	if _, err := p.Receive(t.Context()); err != context.Canceled || p.state("A").roleSent || len(p.queue) != 1 {
+		t.Fatal("failed read consumed wake", err)
+	}
+	f.set(func() { f.down = false })
+	if _, text := next(t, p, 0); strings.Count(text, "architect") != 1 {
+		t.Fatal(text)
+	}
+	p.routeChange(change{TaskID: "A", Action: "stop", Sequence: 3})
+	if _, text := next(t, p, 0); text != "/stop" {
+		t.Fatal(text)
+	}
+	p.routeChange(change{TaskID: "B", Action: "ready", Sequence: 4})
+	if err := p.persist(); err != nil {
+		t.Fatal(err)
+	}
+	f.set(func() { forMe("B")(f); f.role = "tester" })
+	q := newPlatform(p.cfg, p.api)
+	if err := q.start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, text := next(t, q, 0); !strings.Contains(text, "tester") || strings.Contains(text, "architect") {
+		t.Fatal(text)
+	}
+	if strings.Contains(q.lastWrite, "tester") || strings.Contains(q.lastWrite, "architect") {
+		t.Fatal("role persisted to journal")
 	}
 }

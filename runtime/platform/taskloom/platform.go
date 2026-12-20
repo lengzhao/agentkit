@@ -19,6 +19,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lengzhao/agentkit"
@@ -97,8 +98,9 @@ func (c *Config) Validate() error {
 // taskState is what the adapter remembers about one task in this process.
 // StateDir enables durable event tracking independently of the session log.
 type taskState struct {
-	seen  int64 // last timeline sequence already reported to the Agent
-	woken bool  // woken at least once since this process started
+	roleSent bool  // first non-control dispatch per task in this platform process
+	seen     int64 // last timeline sequence already reported to the Agent
+	woken    bool  // woken at least once since this process started
 	// waiting is whether the task waited on the Agent at the last review that
 	// covered it. A task that stops waiting and later waits again re-enters the
 	// inbox and is woken, even when nobody else wrote to it.
@@ -108,6 +110,7 @@ type taskState struct {
 
 type Platform struct {
 	common.InstanceIdentity
+	scope  atomic.Pointer[string]
 	cfg    Config
 	api    *client
 	poll   time.Duration
@@ -175,12 +178,35 @@ func (p *Platform) Receive(ctx context.Context) (agentkit.MessageEvent, error) {
 		if len(p.queue) > 0 {
 			q := p.queue[0]
 			st := p.state(q.task)
+			// Resolve after queue coalescing, including recovered and retry wakes.
+			// Do not change the queued event if reading or checkpointing fails.
+			first := !q.control && !st.roleSent
+			if first {
+				role, err := p.readRole(ctx, q.ev.Envelope.Route)
+				if err != nil {
+					p.fail(err)
+					if err := p.sleep(ctx, p.backoff); err != nil {
+						return agentkit.MessageEvent{}, err
+					}
+					if err := p.step(ctx); err != nil {
+						p.fail(err)
+					}
+					continue
+				}
+				p.backoff = 0
+				if role != "" {
+					q.ev.Message.Content = []agentkit.ContentPart{{Type: "text", Text: "[Taskloom Agent 角色说明]\n" + role + "\n\n" + q.ev.Message.Content[0].Text}}
+				}
+			}
 			if !q.control {
 				st.work.Status = "running"
 				st.work.Updated = p.now()
 			}
 			if err := p.persist(); err != nil {
 				return agentkit.MessageEvent{}, err
+			}
+			if first {
+				st.roleSent = true
 			}
 			p.queue = p.queue[1:]
 			return q.ev, nil
@@ -324,6 +350,13 @@ func (p *Platform) start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if v.Tenant == "" || v.Subject == "" {
+		return fmt.Errorf("%w: missing taskloom identity", errAuth)
+	}
+	scope := p.accountScope(v)
+	if !p.scope.CompareAndSwap(nil, &scope) && *p.scope.Load() != scope {
+		return fmt.Errorf("%w: taskloom identity changed", errAuth)
+	}
 	p.me = v.Subject
 	if p.journal == "" && p.cfg.StateDir != "" {
 		loaded, err := p.restore(ctx, v)
@@ -433,7 +466,9 @@ func (p *Platform) event(taskID, text string) agentkit.MessageEvent {
 		Role:    "user",
 		Content: []agentkit.ContentPart{{Type: "text", Text: text}},
 	}}
-	ev = rctx.WithInboundRoute(ev, agentkit.SessionRouteInput{Platform: platformID, Instance: p.routeInstance(), ChannelID: taskID})
+	// Hosts such as AgentDock use ChannelID for task lookup. Scope only
+	// the delivery key so the business identifier remains unchanged.
+	ev = rctx.WithInboundRoute(ev, agentkit.SessionRouteInput{Platform: platformID, Instance: p.routeInstance(), ChannelID: taskID, DeliveryID: p.taskDelivery(taskID)})
 	if target := agentkit.AgentID(strings.TrimSpace(string(p.cfg.AgentID))); target != "" {
 		ev.Envelope.AgentID = target
 		ev = rtingress.WithEventDelivery(ev, ingress.EventDelivery{Type: "task.ready", ExplicitAgent: true})
@@ -497,17 +532,48 @@ func (p *Platform) routeInstance() string {
 	return platformID
 }
 
+func (p *Platform) taskDelivery(taskID string) agentkit.SessionID {
+	if scope := p.scope.Load(); scope != nil {
+		return rctx.BuildDeliverySessionID(platformID, "tl-"+*scope+"-"+taskID, "", "")
+	}
+	return ""
+}
+
+func (p *Platform) checkRoute(route agentkit.RouteRef) error {
+	target, ok := rctx.DecodeSessionRoute(route)
+	if route.Platform != platformID || route.Instance != p.routeInstance() || !ok || target.ChannelID == "" || target.DeliveryID == "" || target.DeliveryID != p.taskDelivery(target.ChannelID) {
+		return fmt.Errorf("taskloom: mismatched platform instance or identity")
+	}
+	return nil
+}
+
 // SessionMCPServers uses the same client identity as the change feed.
 func (p *Platform) SessionMCPServers(ctx context.Context) ([]capacp.SessionMCPServer, error) {
 	route := rctx.RouteRefFromContext(ctx)
 	if route.Platform != platformID {
 		return nil, nil
 	}
-	if route.Instance != p.routeInstance() {
-		return nil, fmt.Errorf("taskloom: mismatched platform instance")
+	if err := p.checkRoute(route); err != nil {
+		return nil, err
 	}
 	return []capacp.SessionMCPServer{{HTTP: &capacp.HTTPMCPServer{
 		Name: platformID, URL: p.api.base + "/mcp", Type: "streamable-http",
 		Headers: map[string]string{"Authorization": p.api.authorization},
 	}}}, nil
+}
+
+// readRole reads the current authenticated role without caching it across
+// sessions. Never index roles by the task ID or the shared ACP engine.
+func (p *Platform) readRole(ctx context.Context, route agentkit.RouteRef) (string, error) {
+	if err := p.checkRoute(route); err != nil {
+		return "", err
+	}
+	v, err := p.api.me(ctx)
+	if err != nil {
+		return "", err
+	}
+	if v.Kind != "agent" || p.accountScope(v) != *p.scope.Load() {
+		return "", fmt.Errorf("%w: taskloom identity changed", errAuth)
+	}
+	return strings.TrimSpace(v.Prompt), nil
 }

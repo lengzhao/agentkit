@@ -50,9 +50,7 @@ func (p *Platform) turnEnded(out agentkit.OutboundEvent, failed bool) {
 	p.endMu.Unlock()
 }
 
-// taskOf maps a turn's channel to a task this process woke. The channel is the
-// task ID as event set it; a host that namespaces conversations may prefix it
-// ("<scope>-<task>"), so a known task ID at the end also matches.
+// taskOf accepts a raw task ID or a host-prefixed channel (AgentDock).
 func (p *Platform) taskOf(channel string) string {
 	if _, ok := p.tasks[channel]; ok {
 		return channel
