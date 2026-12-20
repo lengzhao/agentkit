@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/lengzhao/agentkit"
+	capacp "github.com/lengzhao/agentkit/cap/acp"
 	"github.com/lengzhao/agentkit/cap/ingress"
 	rtingress "github.com/lengzhao/agentkit/runtime/ingress"
 	"github.com/lengzhao/agentkit/runtime/platform/common"
@@ -432,11 +433,7 @@ func (p *Platform) event(taskID, text string) agentkit.MessageEvent {
 		Role:    "user",
 		Content: []agentkit.ContentPart{{Type: "text", Text: text}},
 	}}
-	instance := p.PlatformInstance()
-	if instance == "" {
-		instance = platformID
-	}
-	ev = rctx.WithInboundRoute(ev, agentkit.SessionRouteInput{Platform: platformID, Instance: instance, ChannelID: taskID})
+	ev = rctx.WithInboundRoute(ev, agentkit.SessionRouteInput{Platform: platformID, Instance: p.routeInstance(), ChannelID: taskID})
 	if target := agentkit.AgentID(strings.TrimSpace(string(p.cfg.AgentID))); target != "" {
 		ev.Envelope.AgentID = target
 		ev = rtingress.WithEventDelivery(ev, ingress.EventDelivery{Type: "task.ready", ExplicitAgent: true})
@@ -491,4 +488,26 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	case <-t.C:
 		return nil
 	}
+}
+
+func (p *Platform) routeInstance() string {
+	if id := p.PlatformInstance(); id != "" {
+		return id
+	}
+	return platformID
+}
+
+// SessionMCPServers uses the same client identity as the change feed.
+func (p *Platform) SessionMCPServers(ctx context.Context) ([]capacp.SessionMCPServer, error) {
+	route := rctx.RouteRefFromContext(ctx)
+	if route.Platform != platformID {
+		return nil, nil
+	}
+	if route.Instance != p.routeInstance() {
+		return nil, fmt.Errorf("taskloom: mismatched platform instance")
+	}
+	return []capacp.SessionMCPServer{{HTTP: &capacp.HTTPMCPServer{
+		Name: platformID, URL: p.api.base + "/mcp", Type: "streamable-http",
+		Headers: map[string]string{"Authorization": p.api.authorization},
+	}}}, nil
 }

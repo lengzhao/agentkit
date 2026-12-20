@@ -1,0 +1,46 @@
+# Taskloom 多账号 MCP
+
+[Taskloom preset](../presets/taskloom.yaml) 已通过 `mcp.default.deps.sessionMCP` 注入 `platform.default`。单账号只需设置 `TASKLOOM_AUTHORIZATION`（完整的 `Bearer …`）和可选的 `TASKLOOM_API_URL`（API 根路径，例如 `http://127.0.0.1:8899/v1`）。无需在 `mcp.json` 再写一次凭据。
+
+## 同一个 Agent 接两个账号
+
+在环境中设置 `TASKLOOM_WORK_KEY`、`TASKLOOM_PERSONAL_KEY`，值都带 `Bearer ` 前缀。将以下内容保存为 `accounts.yaml`，按需调整两个地址。两者可以完全相同。
+
+```yaml
+platform.default:
+  use: platform/multiplex
+  deps:
+    platforms: [platform.work, platform.personal]
+
+platform.work:
+  use: platform/taskloom
+  config:
+    baseUrl: http://127.0.0.1:8899/v1
+    authorizationEnv: TASKLOOM_WORK_KEY
+
+platform.personal:
+  use: platform/taskloom
+  config:
+    baseUrl: http://127.0.0.1:8899/v1
+    authorizationEnv: TASKLOOM_PERSONAL_KEY
+```
+
+```sh
+go run ./cmd/agent -config presets/taskloom.yaml,accounts.yaml
+```
+
+沿用原 preset 的模型配置。其他 preset 可按以下方式把实际接收消息的平台注入 `tool/mcp`。该平台须提供已有的 `cap/acp.SessionMCPProvider` 能力，支持直接接入 Taskloom 或通过 multiplex 接入。
+
+```yaml
+mcp.default:
+  deps:
+    sessionMCP: platform.default
+```
+
+## 账号与路由
+
+- 只维护 `deps.platforms`。Runner 启动时从 PluginKit 构建结果取得具名平台 ID，去掉 `platform.` 前缀后作为路由和会话标识。例如 `platform.work` 对应 `work`。调换顺序或裁剪其他账号不会改变该标识。重命名会切换会话命名空间。多账号请使用具名引用，匿名内联平台仍按位置自动编号。
+- 单账号仍用 `/task`。多个账号提供同名命令时，沿用命令注册器的插件实例后缀，示例为 `/task_platform.work` 和 `/task_platform.personal`。共享入口应限制命令权限。
+- Taskloom 消息在该 MCP 节点只发现来源账号的工具，地址为 `baseUrl` 去掉尾部斜杠后追加 `/mcp`。原有 `mcp.json` 中的其他服务也不会在该节点对 Taskloom 消息开放。其他来源继续使用文件配置。未启用绑定的 MCP 节点行为不变。
+- 工具前缀仍为 `taskloom__`。每个实例单独发现工具并缓存连接。缺失凭据会阻止启动，未知实例、认证失败和跨实例复用旧工具均不会切换账号。轮换凭据后重启进程。
+- ACP 使用 `acp/session-mcp-tools` 的 `deps.runtime` 接入同一工具运行时，保留当前 turn 的路由。外部客户端自行配置的 MCP 不受该路由管理，应避免重复挂载。

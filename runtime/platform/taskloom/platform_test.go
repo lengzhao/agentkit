@@ -390,3 +390,23 @@ func TestLongTimelinePagesBackToLastSeen(t *testing.T) {
 		t.Fatalf("expected one page back: %v", f.reads)
 	}
 }
+
+func TestSessionMCPUsesInboundIdentity(t *testing.T) {
+	p := newTestPlatform(t, newFake())
+	for _, id := range []string{"", "work"} {
+		p.SetPlatformInstance(id)
+		route := p.event("task", "wake").Envelope.Route
+		specs, err := p.SessionMCPServers(rctx.WithRoute(context.Background(), route))
+		if err != nil || len(specs) != 1 || specs[0].HTTP == nil {
+			t.Fatalf("missing server: %v", err)
+		}
+		h := specs[0].HTTP
+		if h.URL != p.api.base+"/mcp" || h.Headers["Authorization"] != p.api.authorization {
+			t.Fatal("MCP identity differs from change feed")
+		}
+		route.Instance = "other"
+		if _, err := p.SessionMCPServers(rctx.WithRoute(context.Background(), route)); err == nil {
+			t.Fatal("accepted another instance")
+		}
+	}
+}

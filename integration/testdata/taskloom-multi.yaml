@@ -1,0 +1,16 @@
+platform.default:
+  use: platform/multiplex
+  deps:
+    platforms: [platform.work, platform.personal]
+
+platform.work:
+  use: platform/taskloom
+  config:
+    baseUrl: ${var:TASKLOOM_API_URL}
+    authorizationEnv: TASKLOOM_WORK_KEY
+
+platform.personal:
+  use: platform/taskloom
+  config:
+    baseUrl: ${var:TASKLOOM_API_URL}
+    authorizationEnv: TASKLOOM_PERSONAL_KEY

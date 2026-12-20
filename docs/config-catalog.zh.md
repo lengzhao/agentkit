@@ -1457,6 +1457,7 @@ Keep each section concise. Preserve exact file paths, function names, and error 
 
 | deps 字段 | 类型 | 说明 |
 |---|---|---|
+| `sessionMCP` | `acp.SessionMCPProvider` | SessionMCP supplies HTTP MCP servers for the current route, taking precedence over file configuration. |
 | `fs`（必填） | `filesystem.Service` | FS reads/writes mcp.json files (scope prefixes allowed). |
 | `credentials` | `credentials.Store` |  |
 | `telemetry`（必填） | `telemetry.Toolkit` |  |
