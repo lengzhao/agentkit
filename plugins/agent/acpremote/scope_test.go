@@ -3,6 +3,7 @@ package acpremote
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/lengzhao/agentkit"
+	capacp "github.com/lengzhao/agentkit/cap/acp"
 	"github.com/lengzhao/agentkit/runtime/rctx"
 	"github.com/lengzhao/agentkit/runtime/session/sessevents"
 	"github.com/lengzhao/agentkit/runtime/session/sessstore"
@@ -17,9 +19,9 @@ import (
 	"github.com/lengzhao/agentkit/testing/agenttest"
 )
 
-// TestAccountPeer is an ACP peer recording the account env it started with.
-func TestAccountPeer(t *testing.T) {
-	record := os.Getenv("AGENTKIT_ACCOUNT_RECORD")
+// TestScopePeer is an ACP peer recording the scope env it started with.
+func TestScopePeer(t *testing.T) {
+	record := os.Getenv("AGENTKIT_SCOPE_RECORD")
 	if record == "" {
 		return
 	}
@@ -39,7 +41,7 @@ func TestAccountPeer(t *testing.T) {
 			if err != nil {
 				os.Exit(2)
 			}
-			_, _ = f.WriteString(os.Getenv("ACCT_HOME") + "\n")
+			_, _ = f.WriteString(os.Getenv("FIXED_HOME") + "\n")
 			_ = f.Close()
 			result = map[string]any{"protocolVersion": 1, "agentCapabilities": map[string]any{}}
 		case "session/new":
@@ -54,13 +56,13 @@ func TestAccountPeer(t *testing.T) {
 	}
 }
 
-// Each turn's CLI runs with its account's env; switching accounts restarts it.
-func TestAccountBindingPerTurn(t *testing.T) {
+// Changing scope restarts the CLI with unchanged env.
+func TestScopeBindingPerTurn(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	accounts := filepath.Join(root, "accounts")
+
 	record := filepath.Join(root, "init.txt")
 	exe, _ := os.Executable()
 	ws := rtworkspace.Static(root)
@@ -69,88 +71,60 @@ func TestAccountBindingPerTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := Config{
-		ID: "test", Command: []string{exe, "-test.run=^TestAccountPeer$"}, Cwd: root,
-		Env:     map[string]string{"AGENTKIT_ACCOUNT_RECORD": record, "ACCT_HOME": "shared"},
-		Account: AccountConfig{Root: accounts, MetadataKey: "uap.accountRef", Env: map[string]string{"ACCT_HOME": "{dir}/codex"}},
+		ID: "test", Command: []string{exe, "-test.run=^TestScopePeer$"}, Cwd: root,
+		Env:             map[string]string{"AGENTKIT_SCOPE_RECORD": record, "FIXED_HOME": "shared"},
+		ProcessScopeKey: "scope",
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	ag, err := New(cfg, Deps{Workspace: ws, FS: bindTestFS(t, root), SessionStore: store, SessionEvents: sessevents.Default, Telemetry: mustToolkit(t)})
+	ag, err := New(cfg, Deps{SessionRestore: rejectScopeRestore{}, Workspace: ws, FS: bindTestFS(t, root), SessionStore: store, SessionEvents: sessevents.Default, Telemetry: mustToolkit(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	a := ag.(*Runtime)
 	t.Cleanup(func() { a.pool.Close() })
-	base, cancel := context.WithTimeout(agenttest.TurnContext("acct-session", "test"), 15*time.Second)
+	base, cancel := context.WithTimeout(agenttest.TurnContext("scope-session", "test"), 15*time.Second)
 	defer cancel()
 	run := func(ref string) {
 		t.Helper()
 		ctx := base
 		if ref != "" {
-			ctx = rctx.WithContextMetadata(base, map[string]any{"uap.accountRef": ref})
+			ctx = rctx.WithContextMetadata(base, map[string]any{"scope": ref})
 		}
 		if err := a.RunTurn(ctx, agentkit.TurnInput{Message: agentkit.ModelMessage{Role: "user", Content: []agentkit.ContentPart{{Type: "text", Text: "hi"}}}, Emit: func(context.Context, agentkit.OutboundEvent) error { return nil }}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	run("acct-a")
-	run("acct-a")
-	run("acct-b")
+	run("scope-a")
+	run("scope-a")
+	run("scope-b")
 	run("")
 	raw, err := os.ReadFile(record)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := strings.Fields(string(raw))
-	want := []string{filepath.Join(accounts, "acct-a", "codex"), filepath.Join(accounts, "acct-b", "codex"), "shared"}
+	want := []string{"shared", "shared", "shared"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("CLI starts = %v, want %v", got, want)
 	}
-	if fi, err := os.Stat(filepath.Join(accounts, "acct-a")); err != nil || fi.Mode().Perm() != 0o700 {
-		t.Fatalf("account dir: %v %v", fi, err)
-	}
 }
 
-func TestAccountRefValidation(t *testing.T) {
-	c := AccountConfig{Root: t.TempDir(), Env: map[string]string{"X": "{dir}"}}
-	for _, bad := range []string{"../x", "a/b", ".hidden", "a..b", strings.Repeat("x", 200)} {
-		ctx := rctx.WithContextMetadata(context.Background(), map[string]any{"accountRef": bad})
-		if _, err := c.accountFor(ctx); err == nil {
-			t.Fatalf("ref %q accepted", bad)
-		}
-	}
-	if acct, err := c.accountFor(context.Background()); err != nil || acct.ref != "" {
-		t.Fatalf("no ref: %+v %v", acct, err)
-	}
-	for _, cfg := range []AccountConfig{{Root: "rel/dir", Env: map[string]string{"X": "y"}}, {Root: "/abs"}, {Env: map[string]string{"X": "y"}}} {
-		if cfg.validate() == nil {
-			t.Fatalf("config %+v accepted", cfg)
-		}
-	}
-}
-
-// An account login runs in that account's directory (bound into the sandbox),
-// keyed per account, and needs no admin: it replaces no shared credentials.
-func TestAccountLogin(t *testing.T) {
+func TestScopeLogin(t *testing.T) {
 	t.Parallel()
-	accounts := t.TempDir()
+
 	script := loginScript(t, `echo https://auth.openai.com/z; echo "home=$CODEX_HOME"; sleep 30`).Args[1]
 	rec := &agenttest.RecordingSandbox{WrappedArgv: []string{"/bin/sh", script}}
 	rt := testLoginRuntime(t, Config{
 		ID: "codex", Command: []string{"x"}, Env: map[string]string{"CODEX_HOME": "/shared"},
-		Login:   LoginConfig{Command: []string{"codex", "login", "--device-auth"}},
-		Account: AccountConfig{Root: accounts, Env: map[string]string{"CODEX_HOME": "{dir}/codex"}},
+		Login:           LoginConfig{Command: []string{"codex", "login", "--device-auth"}},
+		ProcessScopeKey: "scope",
 	}, rec)
-	ctx := rctx.WithContextMetadata(context.Background(), map[string]any{"accountRef": "team-a-1"})
+	ctx := rctx.WithContextMetadata(context.Background(), map[string]any{"scope": "team-a-1"})
 	cmd := findLoginCommand(rt)
 	if _, err := cmd.CommandExec(ctx, ""); err != nil {
 		t.Fatal(err)
-	}
-	dir := filepath.Join(accounts, "team-a-1")
-	call, _ := rec.LastWrapCall()
-	if len(call.Binds) != 1 || call.Binds[0].Path != dir || !call.Binds[0].Writable {
-		t.Fatalf("binds = %+v", call.Binds)
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for {
@@ -158,7 +132,7 @@ func TestAccountLogin(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.Contains(status, "home="+dir+"/codex") {
+		if strings.Contains(status, "home=/shared") {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -166,9 +140,15 @@ func TestAccountLogin(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	// Another account has no pending login of its own.
-	other := rctx.WithContextMetadata(context.Background(), map[string]any{"accountRef": "team-b-1"})
+	// Another scope has no pending login of its own.
+	other := rctx.WithContextMetadata(context.Background(), map[string]any{"scope": "team-b-1"})
 	if out, err := cmd.CommandExec(other, "status"); err != nil || !strings.Contains(out, "没有进行中的登录") {
-		t.Fatalf("other account: %q %v", out, err)
+		t.Fatalf("other scope: %q %v", out, err)
 	}
+}
+
+type rejectScopeRestore struct{}
+
+func (rejectScopeRestore) Restore(context.Context, capacp.SessionRestoreConn, capacp.SessionRestoreParams) (bool, error) {
+	return false, fmt.Errorf("unexpected native restore across scopes")
 }

@@ -23,6 +23,7 @@ type acpSessionBind struct {
 	AgentID      agentkit.AgentID `json:"agentId"`
 	ACPSessionID acp.SessionId    `json:"acpSessionId"`
 	Cwd          string           `json:"cwd"`
+	ProcessScope string           `json:"processScope,omitempty"`
 	ContextEpoch string           `json:"contextEpoch,omitempty"`
 }
 
