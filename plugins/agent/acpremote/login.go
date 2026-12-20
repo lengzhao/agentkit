@@ -46,8 +46,10 @@ var (
 	// loginCodeSep splits a pasted code into pieces that output may echo.
 	loginCodeSep = regexp.MustCompile(`[^A-Za-z0-9_-]+`)
 
-	errLoginClosed = errors.New("acp-remote: login manager closed")
-	errNoLogin     = errors.New("acp-remote: no running login")
+	errLoginClosed      = errors.New("acp-remote: login manager closed")
+	errInvalidLoginCode = errors.New("acp-remote: invalid authorization code")
+	errLoginSubmitted   = errors.New("acp-remote: authorization code already submitted")
+	errNoLogin          = errors.New("acp-remote: no running login")
 )
 
 // loginManager runs CLI login commands in the background, at most one per key
@@ -92,7 +94,7 @@ type loginProcess struct {
 	exitCode int // written before done is closed
 	timer    *time.Timer
 
-	// submitted is the pasted code, kept only to redact it from output.
+	// A nonempty submitted code reserves the single write and stays available for redaction.
 	submitMu  sync.Mutex
 	submitted string
 }
@@ -100,9 +102,10 @@ type loginProcess struct {
 // output returns the login output with any pasted code redacted.
 func (p *loginProcess) output() string {
 	p.submitMu.Lock()
+	text := p.out.String()
 	code := p.submitted
 	p.submitMu.Unlock()
-	return redactLoginCode(p.out.String(), code)
+	return redactLoginCode(text, code)
 }
 
 // redactLoginCode removes a pasted code from CLI output that may echo it,
@@ -251,6 +254,9 @@ func (m *loginManager) Status(key string) (string, bool) {
 // and waits up to submitWait for it to finish. It returns the output written
 // after the code (code redacted) and, once finished, the exit code.
 func (m *loginManager) Submit(ctx context.Context, key, code string) (out string, exitCode int, exited bool, err error) {
+	if len(code) > loginCodeMax || !loginCode.MatchString(code) {
+		return "", 0, false, errInvalidLoginCode
+	}
 	m.mu.Lock()
 	p := m.logins[key]
 	m.mu.Unlock()
@@ -262,7 +268,12 @@ func (m *loginManager) Submit(ctx context.Context, key, code string) (out string
 		return "", 0, false, errNoLogin
 	default:
 	}
+	// Reserve before writing. A failed write can still have sent part of the code.
 	p.submitMu.Lock()
+	if p.submitted != "" {
+		p.submitMu.Unlock()
+		return "", 0, false, errLoginSubmitted
+	}
 	p.submitted = code
 	p.submitMu.Unlock()
 	before := len(p.output())
@@ -514,10 +525,13 @@ func (c loginCommand) CommandExec(ctx context.Context, args string) (string, err
 
 // submit passes a pasted authorization code to the running login.
 func (c loginCommand) submit(ctx context.Context, key, code string) (string, error) {
-	if len(code) > loginCodeMax || !loginCode.MatchString(code) {
+	out, exitCode, exited, err := c.runtime.logins.Submit(ctx, key, code)
+	if errors.Is(err, errInvalidLoginCode) {
 		return "", errors.New(c.usage())
 	}
-	out, exitCode, exited, err := c.runtime.logins.Submit(ctx, key, code)
+	if errors.Is(err, errLoginSubmitted) {
+		return "", fmt.Errorf("本次登录已提交授权码，请用 /%s status 查看进度。", c.Name())
+	}
 	if errors.Is(err, errNoLogin) {
 		return "", fmt.Errorf("没有等待授权码的登录，先执行 /%s 获取授权链接。\n%s", c.Name(), c.usage())
 	}
