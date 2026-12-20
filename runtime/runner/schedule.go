@@ -87,6 +87,14 @@ func (r *Root) handleInbound(ctx context.Context, sched *scheduler, event agentk
 		scoped.Envelope.AgentID = agentID
 		env = env.WithAgentID(agentID)
 	}
+	// A control event is never a user prompt, even if the session went
+	// idle between the platform read and dispatch.
+	if delivery != nil && delivery.Type == "task.stop" {
+		if r.loop.IsSessionBusy(agentkit.SessionID(conversation)) {
+			r.tryStopBusyInbound(ctx, scoped)
+		}
+		return
+	}
 	if len(scoped.Reply) > 0 {
 		if r.loop.TryDeliverPermission(scoped) {
 			return
@@ -118,8 +126,22 @@ func (r *Root) handleInbound(ctx context.Context, sched *scheduler, event agentk
 	// A sequential platform may have observed turn/end before loop teardown
 	// clears its busy flag. Preserve that input as a new scheduler request.
 	queueTurn, _ := scoped.Envelope.Metadata[agentkit.MetadataQueueTurn].(bool)
-	queueTurn = queueTurn || delivery != nil
-	if r.loop.IsSessionBusy(agentkit.SessionID(conversation)) && !subagentComplete && !queueTurn && len(scoped.Uploads) == 0 && len(scoped.Attachments) == 0 {
+	// Task changes steer an active task. Updates alone never start a turn.
+	busy := r.loop.IsSessionBusy(agentkit.SessionID(conversation))
+	if delivery != nil {
+		switch delivery.Type {
+		case "task.update":
+			if !busy {
+				return
+			}
+			queueTurn = false
+		case "task.ready":
+			queueTurn = false
+		default:
+			queueTurn = true
+		}
+	}
+	if busy && !subagentComplete && !queueTurn && len(scoped.Uploads) == 0 && len(scoped.Attachments) == 0 {
 		if r.tryStopBusyInbound(ctx, scoped) {
 			return
 		}

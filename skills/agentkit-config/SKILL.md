@@ -1,37 +1,15 @@
 ---
 name: agentkit-config
-description: 维护已部署 AgentKit 进程的运行时配置（config.yaml、preset、workspace、llm、tools、mcp.json、api.json、agents、skills、.env）。在修改上述配置、解释 L0/L1 覆盖与 workspace 路径、或判断改动是否需要重启时使用。
+description: 维护已有 AgentKit 进程的 YAML 实例图、模型路由、workspace、租户路径和配置生效方式。首次集成用 agentkit，单独修改 mcp.json 或 api.json 用对应专项技能。
 ---
 
-# AgentKit 配置指南
+# 维护已部署的 AgentKit
 
-## 运行态约定
+先确认运行目录、-base、-config 参数、overlay 顺序和当前租户。沿 runner → loop → agent 找到实际引用的实例，检查内联节点。仅调整生效路径上必要的字段。
 
-本 Skill 面向**已编译、正在运行的 AgentKit 进程**。YAML 实例图在**进程启动时**装配；并非所有磁盘配置都需要重启。
-
-| 改动 | 生效方式 |
-|---|---|
-| `config.yaml`、preset、`.env`、Go 插件 | **重启进程** |
-| `mcp.json` | 请用户执行 **`/mcp -u`**（或 `/mcp add`） |
-| `api.json`、`api/*.json` | 请用户执行 **`/openapi -u`**（或 `/openapi add`） |
-| `agents/*.md`、`skills/*/SKILL.md`、`AGENTS.md`、`memory.md` | **下一轮**自动从磁盘读取，无需重启 |
-| `workflows/*.json`（及旁路脚本） | **Provider 每轮重读**（`workflow__*` 工具列表下一轮更新），无需重启 |
-
-改 YAML / preset / `.env` 后必须**请用户重启 agent 进程**。改 MCP / OpenAPI 后请用户执行对应 slash command。不要声称「已生效」，直到用户确认重启或 reload。
-
-可改的运行时文件（路径经 workspace 解析）：
-
-| 类型 | 典型路径 |
-|---|---|
-| L1 override | `config.yaml`（工作目录或启动时指定） |
-| MCP | 默认仅 `global:mcp.json` → `~/.agentkit/mcp.json`；`enableLocal: true` 后另加载 `local:mcp.json` → `.agentkit/mcp.json` |
-| OpenAPI | `local:api.json`、`api/*.json` |
-| 子 agent | `local:agents/*.md`、`global:agents/*.md` |
-| Skills | `local:skills/`、`global:skills/`、`local:../skills/` |
-| Workflows | `local:workflows/`、`global:workflows/`（见 skill `workflow-manager`） |
-| 密钥 | `local:.env` 或进程环境变量 |
-
-Preset（`-config presets/...`）在**启动参数**里指定，改 preset 同样需要改启动命令并重启。
+- 查模型、提示词、实例 ID 或 preset 时读[实例与覆盖示例](references/instances.md)。
+- 查本地和全局文件、子 Agent、密钥或多租户时读[工作区与访问范围](references/workspace.md)。不要仅凭当前目录推断租户根。
+- 调整 MCP 或 OpenAPI 的文件列表时检查 enableLocal 和 files；具体协议字段分别由 mcp-manager、openapi-manager 处理。
 
 ## 配置模型
 
@@ -39,7 +17,7 @@ Preset（`-config presets/...`）在**启动参数**里指定，改 preset 同�
 
 | 层 | 来源 | 说明 |
 |---|---|---|
-| L0 | 随二进制发布的 `config.base.yaml` | 默认实例图；实例 id 以 `.default` 结尾 |
+| L0 | `config.base.yaml` 或 `-base` 指定文件 | 默认实例图；以实际实例 ID 为准 |
 | L1 | `config.yaml` 或 `-config` 路径 | 用户 override；同 id 与 L0 **深合并**（`use` 变更时整颗替换） |
 
 合并规则：
@@ -49,167 +27,14 @@ Preset（`-config presets/...`）在**启动参数**里指定，改 preset 同�
 3. **字段级**（深合并时）：标量覆盖；列表整体覆盖；`key+: [...]` 追加；`key-: [...]` 按值删减列表元素；`key: null` 删除 map 键。同一 overlay 内顺序：覆盖 → `+` → `-`。
 4. 节点可 `extends: other.instance.id` 继承另一实例（YAML 层展开，需无环）。
 
-## 推荐工作流
+## 生效与验证
 
-1. **确认目标**：要改模型、工具、MCP、OpenAPI、prompt、子 agent 还是 workspace？
-2. **定位文件**：按下方各节找到对应磁盘路径；需要改 YAML 实例时，先弄清当前生效的 `config.yaml` / preset 里写了什么。
-3. **写盘**：用 read / edit / write 修改配置文件。
-4. **触发生效**：YAML / preset / `.env` → 请用户**重启**；`mcp.json` → **`/mcp -u`**；`api.json` → **`/openapi -u`**；agents / skills → 下轮自动生效。
-5. **验证**：请用户发一条探测消息，或检查预期工具是否出现在工具列表中。
-
-## 常用实例 id
-
-改 `config.yaml` 时按 id 整颗替换对应实例：
-
-| 实例 id | 作用 | 典型 override |
-|---|---|---|
-| `workspace.default` | global/local 根与 scope | `scope: local` |
-| `llm.default` | 模型与 API 端点 | `model`、`baseUrl`、`apiKeyRef` |
-| `agent.assistant.default` | 主 agent（交互 coding，无 turn-continue） | `model`、`retry` |
-| `agent.worker.default` | 自主 worker agent | 同 assistant，但 `hooks.worker` 含 `hook/turn-continue` |
-| `tools.default` | 工具集与策略 | 增删 `deps.tools`、挂 `dynamicTools` |
-| `prompt.default` | system prompt 拼装 | 调整 `deps.sections` |
-| `skills.default` | skill 目录 | `dirs` 叠加路径 |
-| `sessionStore.default` | 会话持久化 | `dir`、`maxLoadedEvents` |
-| `runner.default` | 并发与 session 语义 | `sessionScope`、`maxConcurrentTurns`、`inject`、`defaultTimezone` |
-| `platform.default` | 入口形态 | `platform/cli`、`platform/worker` 等 |
-| `credentials.default` | 密钥解析 | `.env` 文件列表 |
-| `mcp.default` | MCP 配置文件列表 | `files` 路径；`enableLocal` 开启 local |
-| `openapi.default` | OpenAPI 索引文件列表 | `files` 路径 |
-
-## Workspace 路径
-
-`workspace/default` 定义两个根：
-
-- **global**：`~/.agentkit`（跨项目共享）
-- **local**：`<cwd>/.agentkit`（项目/租户私有）
-
-通过 `scope` 选择默认根（常见 preset 用 `local`）。
-
-| 写法 | 含义 |
+| 改动 | 生效方式 |
 |---|---|
-| `sessions` | 相对当前 scope 默认根 |
-| `global:skills` | `~/.agentkit/skills` |
-| `local:skills` | `<cwd>/.agentkit/skills` |
-| `local:../skills` | `<cwd>/skills`（随仓库提交） |
-| `work` | scope 根下的 `work/` 子目录 |
+| `config.yaml`、preset、`.env`、Go 插件 | **重启进程** |
+| `mcp.json` | 请用户执行 **`/mcp -u`**（或 `/mcp add`） |
+| `api.json`、`api/*.json` | 请用户执行 **`/openapi -u`**（或 `/openapi add`） |
+| `agents/*.md`、`skills/*/SKILL.md`、`AGENTS.md`、`memory.md` | **下一轮**自动从磁盘读取，无需重启 |
+| `workflows/*.json`（及旁路脚本） | **Provider 每轮重读**（`workflow__*` 工具列表下一轮更新），无需重启 |
 
-文件工具与 shell 的读写根由 `tool.fs-workspace.default.config.root` / `tool.shell-bash.default.config.workDir` 决定（L0 默认均为 `work/`）。`AGENTS.md`、`memory.md`、`skills/` 等落在 local 根时，可用 `local:…` 前缀或 `../`（`unrestricted: true` 时）读写。默认将路径限制在 `root` 内；设 `unrestricted: true` 可关闭路径权限控制。更强隔离后续走 sandbox。
-
-Skills 目录叠加：`dirs: [local:../skills, local:skills, global:skills]`，先命中者优先。
-
-## 最小 override 示例
-
-### IM 多用户 inject
-
-```yaml
-runner.default:
-  config:
-    inject:
-      - sender_id
-      - sender_name
-      - platform
-      - chat_id
-      - timestamp
-      - task_id
-    defaultTimezone: Asia/Shanghai
-```
-
-内置项：`sender_id`、`sender_name`、`sender_email`、`mentions`、`platform`、`chat_id`、`timestamp`、`task_id`、`trace_id`、`language`、`custom.*`，或任意 `MessageEvent.Envelope.Metadata` 键名。`sender_name` / `sender_email` 由各 platform 入站时写入 Metadata（Lark/Slack 查询用户 API；chat-api 由 `X-Chat-API-User-Name` / `X-Chat-API-User-Email` header 提供）。`mentions` 由 Lark/飞书/Slack 解析消息内 @ 提及用户后写入（含 user/open_id、姓名、邮箱）。
-
-### 切换模型
-
-```yaml
-llm.default:
-  use: llm/openai-compatible
-  config:
-    model: gpt-5.4
-    baseUrl: https://api.openai.com/v1
-    apiKeyRef: env:OPENAI_API_KEY
-  deps:
-    credentials: credentials.default
-```
-
-### 项目 coding
-
-```yaml
-workspace.default:
-  use: workspace/default
-  config:
-    scope: local
-
-# fs / shell 默认 root 与 workDir 均为 work，通常无需覆盖。
-```
-
-### 自定义 system prompt
-
-```yaml
-prompt.default:
-  use: prompt/assembler/default
-  deps:
-    sections:
-      - prompt.custom.default
-      - prompt.agents-md.default
-      - prompt.skills.default
-      - prompt.subagents.default
-
-prompt.custom.default:
-  use: prompt/section/static
-  config:
-    name: custom-instructions
-    content: |
-      你是一名资深 Go 工程师。
-      - 优先最小化 diff
-      - 修改后运行测试再声称完成
-```
-
-## MCP 动态工具
-
-YAML 实例 `mcp.default` 在启动时读取 `mcp.json` 并注册动态工具。字段说明、示例与维护流程见 Skill **`mcp-manager`**（`skill(name="mcp-manager")`）。改 `mcp.json` 后请用户执行 **`/mcp -u`**。
-
-## OpenAPI 动态工具
-
-YAML 实例 `openapi.default` 在启动时读取 `api.json` 并注册 HTTP 动态工具。字段说明、bind 约定与维护流程见 Skill **`openapi-manager`**（`skill(name="openapi-manager")`）。改 `api.json` 或 `api/*.json` 后请用户执行 **`/openapi -u`**。
-
-## 子 Agent
-
-定义文件放在 `local:agents/` 或 `global:agents/`。每个子 agent 一个 `agents/<name>.md`（frontmatter + 指令正文）。主 agent 通过 `delegate` 委派；子 agent 工具集为只读 fs + web。
-
-新增或修改子 agent 定义后**下轮自动生效**，无需重启。详见 `docs/guides/subagent.zh.md`。
-
-## 多租户
-
-多租户部署使用 `workspace/tenant`：
-
-- 每租户独立 local 根（默认 `~/.agentkit/tenants/<租户键>`）
-- `AGENTS.md`、`memory.md`、`skills/` 在 local 根，fs 默认可直接读写；shell 默认 cwd 为 `work/`
-- 共享资源（skills、mcp.json）放 `global:` 路径
-
-## 密钥与敏感信息
-
-- API Key 通过环境变量注入，配置中引用 `env:OPENAI_API_KEY` 等。
-- 可从 `local:.env` 加载；改 `.env` 后同样**需要重启**。
-- **不要把明文 secret 写进配置文件或提交到 git**。
-
-## Preset 速查
-
-改 preset 需修改进程启动参数（`-config`）并重启：
-
-| preset | 场景 |
-|---|---|
-| `coding.yaml` | 项目目录交互 coding |
-| `autonomous.yaml` | 自主长跑（turn-continue、todo/finish） |
-| `worker.yaml` | headless 一次性（需链 `autonomous`） |
-| `daemon.yaml` | 固定间隔守护（需链 `autonomous`） |
-| `cron.yaml` | 日历 cron + 自主排期（需链 `autonomous`） |
-| `web.yaml` | 网络搜索 + 抓取 |
-| `multi-tenant.yaml` | 多租户 IM 隔离 |
-
-链式示例：`-config presets/autonomous.yaml,presets/worker.yaml`
-
-## 注意
-
-- 同 id **整颗替换**：改 `deps` 子列表时须写全，漏写会从图中消失。
-- YAML / preset / `.env` / Go 插件改完后**必须重启**；`mcp.json` / `api.json` 用 **`/mcp -u`** / **`/openapi -u`**；agents / skills 下轮自动生效。
-- 生效前不要声称配置已可用，也不要调用依赖新配置的工具。
-- 密钥用 `env:VAR_NAME` 引用，不写明文 secret。
+先检查合并后的依赖、禁用节点和权限范围。Go 变更需先重编译部署。用实际工具列表或无副作用的回合验证；若没有重启或刷新权限，交付待执行命令并注明当前状态。

@@ -56,6 +56,8 @@ Configuration: `config.base.yaml` (L0, shipped with the repo) plus `config.yaml`
 
 ## Quick start
 
+Using a coding assistant? Install the [AgentKit skill](skills/README.md) to select presets, embed a runner in Go, or build plugins.
+
 ### Requirements
 
 - Go 1.26+
@@ -79,7 +81,7 @@ go run ./cmd/agent "Summarize this repo layout"
 go run ./cmd/agent -config presets/coding.yaml "your task"
 
 # Local smoke without an API key (scripted LLM)
-go run ./cmd/agent -config presets/coding-smoke.yaml "List the directory and read README"
+go run ./cmd/agent -config presets/smoke-no-api-key.yaml,skills/agentkit/assets/chat.yaml,skills/agentkit/assets/assistant.yaml,skills/agentkit/assets/demo.yaml
 ```
 
 ### Local overrides
@@ -122,8 +124,8 @@ agentkit/
 ├── plugins/            # Tools, hooks, policy, prompts, learning, …
 ├── cap/                # Swappable capability interfaces and DTOs
 ├── examples/
-│   ├── agents/         # Sub-agent examples
-│   └── skills/         # Agent skill examples
+│   └── agents/         # Sub-agent examples
+├── skills/             # Developer and runtime skills
 └── docs/               # Design docs (Chinese; see docs/README.md)
 ```
 

@@ -25,8 +25,6 @@ import (
 	"github.com/lengzhao/pluginkit/build"
 )
 
-const defaultMaxConcurrentTurns = 64
-
 type Config struct {
 	// ShutdownTimeoutSeconds bounds how long shutdown waits for in-flight turns
 	// to finish on normal exit (e.g. platform EOF). 0 waits indefinitely.
@@ -39,7 +37,7 @@ type Config struct {
 	// history: "channel" (default), "thread", or "user".
 	SessionScope string `json:"sessionScope"`
 	// MaxConcurrentTurns caps how many turns run at once across distinct effective
-	// sessions. Defaults to 64. Ordering within one session is always preserved.
+	// sessions. Zero leaves cross-session concurrency uncapped. Ordering within one session is always preserved.
 	MaxConcurrentTurns int `json:"maxConcurrentTurns"`
 	// Inject lists fields prepended to each inbound user message as
 	// [meta sender_id=... timestamp="..." task_id="..." ...].
@@ -88,9 +86,7 @@ type Root struct {
 //
 // SetDefaults implements pluginkit.Defaulter.
 func (c *Config) SetDefaults() {
-	if c.MaxConcurrentTurns == 0 {
-		c.MaxConcurrentTurns = defaultMaxConcurrentTurns
-	}
+
 }
 
 // Validate implements pluginkit.Validator.
@@ -176,7 +172,22 @@ func agentSessionStore(ag agentkit.Agent) agentkit.SessionStore {
 	return src.SessionStore()
 }
 
+// BindPlatformInstances connects platform aggregators to their named leaves
+// before any initializer, schedule or receive loop can use their routes.
+func BindPlatformInstances(result *build.Result) error {
+	instances := build.CollectInstances[agentkit.Platform](result)
+	for _, collector := range build.Collect[build.ContributionsSetter[build.TypedInstance[agentkit.Platform]]](result) {
+		if err := collector.SetContributions(instances); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r *Root) Run(ctx context.Context, result *build.Result) error {
+	if err := BindPlatformInstances(result); err != nil {
+		return err
+	}
 	if err := attachCommands(result); err != nil {
 		return err
 	}

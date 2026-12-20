@@ -24,26 +24,27 @@ func parseCatalogSlashArgs(args string) (global bool, payload string, rest []str
 }
 
 func resolveCatalogSessionID(ctx context.Context, store agentkit.SessionStore) (agentkit.SessionID, error) {
-	sessionID := rctx.ActiveEntryKeyFromContext(ctx)
-	if sessionID == "" {
-		sessionID = rctx.SessionIDFromContext(ctx)
-	}
-	if sessionID == "" {
-		return "", nil
-	}
-	if store == nil {
-		return sessionID, nil
-	}
-	if activeStore, ok := store.(agentkit.ActiveSessionStore); ok {
-		active, err := activeStore.ActiveSession(ctx, sessionID)
-		if err != nil {
-			return "", err
-		}
-		if active != "" {
-			sessionID = active
+	// Mirror runner.resolveConversation so a session bind written by a command
+	// is read back by the next turn: an explicit active-session switch (/new)
+	// wins, otherwise the turn conversation, which callers such as a gateway
+	// with its own logical session id may set apart from the delivery route.
+	entry := rctx.ActiveEntryKeyFromContext(ctx)
+	conversation := rctx.SessionIDFromContext(ctx)
+	if entry != "" && store != nil {
+		if activeStore, ok := store.(agentkit.ActiveSessionStore); ok {
+			active, err := activeStore.ActiveSession(ctx, entry)
+			if err != nil {
+				return "", err
+			}
+			if active != "" && active != entry {
+				return active, nil
+			}
 		}
 	}
-	return sessionID, nil
+	if conversation != "" {
+		return conversation, nil
+	}
+	return entry, nil
 }
 
 // resolveCatalogAgentRouting matches runner inbound resolution (without per-message agent_id).

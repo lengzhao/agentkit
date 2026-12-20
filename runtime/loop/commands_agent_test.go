@@ -296,3 +296,35 @@ func TestAgentChannelUseAppliesAcrossThreads(t *testing.T) {
 		t.Fatalf("cross-thread read did not see channel bind; output:\n%s", out)
 	}
 }
+
+// Regression: a gateway that carries its own logical session id on the turn
+// (Conversation differs from the delivery route) must see /agent use applied
+// to that session, the key the runner resolves for the next turn.
+func TestAgentUseBindsTurnConversation(t *testing.T) {
+	t.Parallel()
+	delivery := rctx.BuildDeliverySessionID("chat-api", "lease-test", "conv_X", "U1")
+	env := rctx.ResolveEnvelope(rctx.WithDeliveryRoute(agentkit.MessageEvent{Envelope: agentkit.TurnEnvelope{Route: agentkit.RouteRef{Instance: "chat-api"},
+		Actor: agentkit.ActorRef{UserID: "U1"}}}, rctx.SessionRoute("chat-api", string(delivery))), rctx.DefaultRoutePolicy(agentkit.SessionScopeChannel))
+	const logical = agentkit.SessionID("sess-logical-1")
+	if agentkit.SessionID(env.Conversation) == logical {
+		t.Fatal("test needs a logical session distinct from the delivery route")
+	}
+	ctx := rctx.WithConversation(rctx.ApplyEnvelopeToContext(context.Background(), env), string(logical))
+	mem, err := sessstore.NewMemory(sessstore.MemoryConfig{ID: logical})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := sessstore.NewStaticStore(mem)
+	cmd := rtloop.AgentCommand([]agentkit.Agent{stubDetailAgent{id: "default"}, stubDetailAgent{id: "codex"}},
+		store, "default", rtworkspace.Static(t.TempDir()))
+	if _, err := cmd.CommandExec(ctx, "use codex"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.AgentBind(ctx, logical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "codex" {
+		t.Fatalf("bind on logical session = %q, want codex", got)
+	}
+}

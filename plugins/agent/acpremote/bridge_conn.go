@@ -225,8 +225,13 @@ func (b *bridge) connectSubprocess(ctx context.Context, st *connLocalState) (*su
 	if err != nil {
 		return nil, err
 	}
+	account, err := b.cfg.Account.accountFor(ctx)
+	if err != nil {
+		return nil, err
+	}
 	execution, _ := rctx.ExecutionFromContext(ctx)
-	if st.proc != nil && st.proc.alive() && (st.proc.authenticated || b.cfg.AuthMethod == "") && st.proc.cwd == cwd && st.proc.epoch == execution.Epoch {
+	// A different account needs a CLI started with that account's env.
+	if st.proc != nil && st.proc.alive() && (st.proc.authenticated || b.cfg.AuthMethod == "") && st.proc.cwd == cwd && st.proc.epoch == execution.Epoch && st.proc.account == account.ref {
 		return st.proc, nil
 	}
 	if st.proc != nil {
@@ -239,7 +244,8 @@ func (b *bridge) connectSubprocess(ctx context.Context, st *connLocalState) (*su
 	if processCtx == nil {
 		processCtx = ctx
 	}
-	cmd, err := buildACPCmd(ctx, processCtx, b.sandbox, cwd, b.cfg.Command, b.cfg.Env)
+	cmdCtx, env := account.apply(ctx, b.cfg.Env)
+	cmd, err := buildACPCmd(cmdCtx, processCtx, b.sandbox, cwd, b.cfg.Command, env)
 	if err != nil {
 		return nil, err
 	}
@@ -287,6 +293,7 @@ func (b *bridge) connectSubprocess(ctx context.Context, st *connLocalState) (*su
 	done := make(chan struct{})
 	proc := &subprocess{
 		cwd:               cwd,
+		account:           account.ref,
 		epoch:             execution.Epoch,
 		cmd:               cmd,
 		conn:              conn,

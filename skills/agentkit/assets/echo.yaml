@@ -1,0 +1,6 @@
+# Apply after assistant.yaml in a binary that imports echo.go.
+tool.echo.demo:
+  use: tool/demo-echo
+tools.default:
+  deps:
+    tools+: [tool.echo.demo]

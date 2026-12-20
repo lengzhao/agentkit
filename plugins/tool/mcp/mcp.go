@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/lengzhao/agentkit"
+	capacp "github.com/lengzhao/agentkit/cap/acp"
 	"github.com/lengzhao/agentkit/cap/credentials"
 	"github.com/lengzhao/agentkit/cap/filesystem"
 	captelemetry "github.com/lengzhao/agentkit/cap/telemetry"
@@ -47,13 +49,17 @@ func (c *MCPConfig) SetDefaults() {
 }
 
 type MCPDeps struct {
+	// SessionMCP supplies HTTP MCP servers for the current route, taking precedence over file configuration.
+	SessionMCP capacp.SessionMCPProvider `json:"sessionMCP,omitempty"`
 	// FS reads/writes mcp.json files (scope prefixes allowed).
-	FS          filesystem.Service      `json:"fs"`
-	Credentials credentials.Store       `json:"credentials,omitempty"`
-	Telemetry   captelemetry.Toolkit    `json:"telemetry"`
+	FS          filesystem.Service   `json:"fs"`
+	Credentials credentials.Store    `json:"credentials,omitempty"`
+	Telemetry   captelemetry.Toolkit `json:"telemetry"`
 }
 
 type mcpProvider struct {
+	sessionMCP capacp.SessionMCPProvider
+
 	files       []string
 	enableLocal bool
 	fs          filesystem.Service
@@ -68,8 +74,9 @@ type mcpProvider struct {
 }
 
 type mcpTool struct {
-	def      toolDefinition
-	provider *mcpProvider
+	def         toolDefinition
+	provider    *mcpProvider
+	routeServer *serverConfig
 }
 
 // NewMCP registers tool/mcp: Load mcpServers JSON and expose MCP tools as dynamic model-visible tools.
@@ -88,6 +95,7 @@ func NewMCP(cfg MCPConfig, deps MCPDeps) (agentkit.ToolProvider, error) {
 	}
 	files := resolveMCPFiles(cfg)
 	return &mcpProvider{
+		sessionMCP:  deps.SessionMCP,
 		files:       files,
 		enableLocal: cfg.EnableLocal,
 		fs:          deps.FS,
@@ -144,15 +152,34 @@ func idleTimeoutFromConfig(seconds *int) time.Duration {
 }
 
 func (p *mcpProvider) ListTools(ctx context.Context) ([]agentkit.Tool, error) {
-	_, defs, err := p.cached(ctx)
+	servers, err := p.routeServers(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]agentkit.Tool, 0, len(defs))
-	for _, def := range defs {
-		out = append(out, &mcpTool{def: def, provider: p})
+	if len(servers) == 0 {
+		_, defs, err := p.cached(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return p.wrapTools(defs, nil), nil
+	}
+	var out []agentkit.Tool
+	for _, server := range servers {
+		defs, err := p.pool.tools(ctx, server, nil)
+		if err != nil {
+			return nil, fmt.Errorf("MCP discovery: %w", err)
+		}
+		out = append(out, p.wrapTools(defs, &server)...)
 	}
 	return out, nil
+}
+
+func (p *mcpProvider) wrapTools(defs []toolDefinition, server *serverConfig) []agentkit.Tool {
+	out := make([]agentkit.Tool, 0, len(defs))
+	for _, def := range defs {
+		out = append(out, &mcpTool{def: def, provider: p, routeServer: server})
+	}
+	return out
 }
 
 // cached returns the last loaded server configs and tool definitions,
@@ -529,7 +556,24 @@ func (t *mcpTool) InputSchema() agentkit.JSONSchema {
 }
 
 func (t *mcpTool) Call(ctx context.Context, input json.RawMessage) (string, error) {
-	result, err := t.provider.callTool(ctx, t.def.ExposedName, input)
+	servers, err := t.provider.routeServers(ctx)
+	if err != nil {
+		return "", err
+	}
+	var result mcpCallOutcome
+	if t.routeServer != nil {
+		if !slices.ContainsFunc(servers, func(s serverConfig) bool {
+			return s.routeKey == t.routeServer.routeKey && s.fingerprint() == t.routeServer.fingerprint()
+		}) {
+			return "", fmt.Errorf("MCP tool does not belong to this platform instance")
+		}
+		result, err = t.provider.pool.call(ctx, *t.routeServer, t.def.OriginalName, input, nil)
+	} else {
+		if len(servers) > 0 {
+			return "", fmt.Errorf("file-backed MCP tool unavailable on this route")
+		}
+		result, err = t.provider.callTool(ctx, t.def.ExposedName, input)
+	}
 	if err != nil {
 		return err.Error(), err
 	}

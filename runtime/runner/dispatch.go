@@ -17,7 +17,7 @@ import (
 // Per-session ordering is enforced here with one worker per session drained in
 // FIFO order. Session queue bookkeeping is owned by a single goroutine (regCh).
 //
-// Concurrency is capped by a slot semaphore: a slot is acquired when a worker
+// A positive limit enables a slot semaphore: a slot is acquired when a worker
 // starts dispatching a request and released when that dispatch finishes. The
 // platform receive path does not take slots, so inbound can still be read while
 // a turn waits on human input (permission pending).
@@ -51,13 +51,14 @@ func newScheduler(
 	dispatch func(context.Context, agentkit.LoopRequest) error,
 	onError func(context.Context, agentkit.LoopRequest, error),
 ) *scheduler {
-	if maxConcurrent <= 0 {
-		maxConcurrent = 1
+	var slots chan struct{}
+	if maxConcurrent > 0 {
+		slots = make(chan struct{}, maxConcurrent)
 	}
 	s := &scheduler{
 		dispatch: dispatch,
 		onError:  onError,
-		slots:    make(chan struct{}, maxConcurrent),
+		slots:    slots,
 		regCh:    make(chan func(map[agentkit.SessionID]*sessionQueue)),
 		queues:   make(map[agentkit.SessionID]*sessionQueue),
 	}
@@ -115,6 +116,9 @@ func (s *scheduler) withQueues(fn func(map[agentkit.SessionID]*sessionQueue)) bo
 
 // acquire takes one concurrency slot before running a turn.
 func (s *scheduler) acquire(ctx context.Context) error {
+	if s.slots == nil {
+		return ctx.Err()
+	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()

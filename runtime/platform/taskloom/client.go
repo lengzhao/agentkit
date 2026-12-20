@@ -37,9 +37,15 @@ var errAuth = errors.New("taskloom credential rejected")
 // resynchronizes from the task list.
 var errBadCursor = errors.New("taskloom change cursor rejected")
 
-type viewer struct{ Tenant, Subject, Kind string }
+type viewer struct {
+	Tenant, Subject, Kind, Prompt string
+	PromptVersion                 int64
+}
 
-type change struct{ TaskID, Kind string }
+type change struct {
+	TaskID, Kind, Action, Reason string
+	Sequence                     int64
+}
 
 type changePage struct {
 	Changes []change
@@ -247,6 +253,7 @@ func (c *client) listTasks(ctx context.Context, mine bool, query string, limit i
 
 // taskPage is the part of GET /tasks/{id} the /task show command prints.
 type taskPage struct {
+	Wait *struct{}
 	Task struct {
 		ID, Title, Goal, Criteria, Owner string
 	}

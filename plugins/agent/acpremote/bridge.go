@@ -71,6 +71,7 @@ type bridge struct {
 
 type subprocess struct {
 	cwd               string
+	account           string // account ref the CLI was started with ("" = none)
 	epoch             string
 	cmd               *exec.Cmd
 	conn              *acp.ClientSideConnection

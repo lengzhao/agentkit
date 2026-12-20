@@ -2,7 +2,7 @@
 
 `config.base.yaml` 已**默认装配**：`tools.runtime.workflow`（sibling 执行面：shell-bash + fs + MCP/OpenAPI）、`tool.workflow.default`（dirs 默认 `local:workflows → global:workflows`，deps 含 llm/subagent/telemetry/shell），并挂进 `tools.default` 的 `deps.dynamicTools`。**零配置即可用**；仅需定制（改 dirs、换执行面工具集、关 telemetry 等）时才在本地 YAML 覆盖同 id 实例，改后**重启** AgentKit 进程。
 
-以下为 base 默认形态（覆盖时同 id 整颗替换）：
+以下为 base 默认形态（同 id 且 use 不变时深合并，列表赋值整体替换）：
 
 ```yaml
 tools.runtime.workflow:
@@ -12,6 +12,7 @@ tools.runtime.workflow:
   deps:
     hooks: hooks.default
     tools:
+      - tool.read-output.default
       - tool.shell-bash.default
     toolPacks:
       - tool.fs-workspace.default

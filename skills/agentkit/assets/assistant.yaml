@@ -1,0 +1,23 @@
+# Platform-independent assistant with no tools or schedules.
+tools.default:
+  use: tools/runtime
+  deps:
+    hooks: hooks.default
+    tools: []
+    toolPacks: []
+    dynamicTools: []
+    policies: [policy.dangerous-shell.default]
+
+runner.default:
+  deps:
+    schedules: []
+    init: null
+loop.default:
+  deps:
+    agents: [agent.assistant.default]
+agent.assistant.default:
+  deps:
+    llm: llm.default
+prompt.default:
+  deps:
+    sections: [prompt.persona.default]

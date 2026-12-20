@@ -16,7 +16,7 @@ import (
 
 func (a *Runtime) Commands() []agentkit.Command {
 	cmds := []agentkit.Command{acpCommand{runtime: a}}
-	if len(a.cfg.LoginCommand) > 0 {
+	if len(a.cfg.Login.Command) > 0 {
 		cmds = append(cmds, loginCommand{runtime: a})
 	}
 	return cmds

@@ -27,6 +27,9 @@ type clientPool struct {
 }
 
 type serverSession struct {
+	// Route catalogs follow connection lifetime. File-backed catalogs are refreshed by /mcp.
+	catalogMu   sync.Mutex
+	catalog     []toolDefinition
 	fingerprint string
 	client      *mcpclient.Client
 	lastUsed    time.Time
@@ -69,18 +72,31 @@ func (p *clientPool) reapLoop(idleTTL time.Duration) {
 
 func (p *clientPool) tools(ctx context.Context, server serverConfig, creds credentials.Store) (out []toolDefinition, err error) {
 	defer p.recoverServer(server, ctx, &err)
-	client, err := p.ensure(ctx, server, creds)
+	if server.routeKey != "" && server.TimeoutSeconds > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(server.TimeoutSeconds)*time.Second)
+		defer cancel()
+	}
+	sess, err := p.ensure(ctx, server, creds)
 	if err != nil {
 		return nil, err
 	}
-	if client == nil {
+	if sess == nil || sess.client == nil {
 		return nil, fmt.Errorf("mcp server %q: nil client", server.Name)
 	}
-	result, err := client.ListTools(ctx, mcplib.ListToolsRequest{})
+	if server.routeKey != "" {
+		sess.catalogMu.Lock()
+		defer sess.catalogMu.Unlock()
+		if sess.catalog != nil {
+			return sess.catalog, nil
+		}
+	}
+	result, err := sess.client.ListTools(ctx, mcplib.ListToolsRequest{})
 	if err != nil {
 		p.evict(p.poolKey(ctx, server))
 		return nil, err
 	}
+	out = make([]toolDefinition, 0, len(result.Tools))
 	prefix := server.toolPrefix()
 	for _, tool := range result.Tools {
 		if !server.allowsTool(tool.Name) {
@@ -94,16 +110,19 @@ func (p *clientPool) tools(ctx context.Context, server serverConfig, creds crede
 			InputSchema:  toolInputSchema(tool),
 		})
 	}
+	if server.routeKey != "" {
+		sess.catalog = out
+	}
 	return out, nil
 }
 
 func (p *clientPool) call(ctx context.Context, server serverConfig, toolName string, input json.RawMessage, creds credentials.Store) (outcome mcpCallOutcome, err error) {
 	defer p.recoverServer(server, ctx, &err)
-	client, err := p.ensure(ctx, server, creds)
+	sess, err := p.ensure(ctx, server, creds)
 	if err != nil {
 		return mcpCallOutcome{}, err
 	}
-	if client == nil {
+	if sess == nil || sess.client == nil {
 		return mcpCallOutcome{}, fmt.Errorf("mcp server %q: nil client", server.Name)
 	}
 	if server.TimeoutSeconds > 0 {
@@ -115,7 +134,7 @@ func (p *clientPool) call(ctx context.Context, server serverConfig, toolName str
 	if err != nil {
 		return mcpCallOutcome{}, err
 	}
-	result, err := client.CallTool(ctx, mcplib.CallToolRequest{
+	result, err := sess.client.CallTool(ctx, mcplib.CallToolRequest{
 		Params: mcplib.CallToolParams{
 			Name:      toolName,
 			Arguments: args,
@@ -148,13 +167,16 @@ func (p *clientPool) recoverServer(server serverConfig, ctx context.Context, err
 }
 
 func (p *clientPool) poolKey(ctx context.Context, server serverConfig) string {
+	if server.routeKey != "" {
+		return "route\x00" + server.routeKey
+	}
 	if server.Global {
 		return "global\x00" + server.Name
 	}
 	return rctx.WorkspaceFromContext(ctx) + "\x00" + server.Name
 }
 
-func (p *clientPool) ensure(ctx context.Context, server serverConfig, creds credentials.Store) (*mcpclient.Client, error) {
+func (p *clientPool) ensure(ctx context.Context, server serverConfig, creds credentials.Store) (*serverSession, error) {
 	fp := server.fingerprint()
 	key := p.poolKey(ctx, server)
 
@@ -162,9 +184,8 @@ func (p *clientPool) ensure(ctx context.Context, server serverConfig, creds cred
 	p.evictIdleLocked(p.now())
 	if sess, ok := p.sessions[key]; ok && sess.fingerprint == fp && sess.client != nil {
 		sess.lastUsed = p.now()
-		client := sess.client
 		p.mu.Unlock()
-		return client, nil
+		return sess, nil
 	}
 	var stale *mcpclient.Client
 	if sess, ok := p.sessions[key]; ok && sess.client != nil {
@@ -188,13 +209,13 @@ func (p *clientPool) ensure(ctx context.Context, server serverConfig, creds cred
 	if sess, ok := p.sessions[key]; ok && sess.fingerprint == fp && sess.client != nil {
 		client.Close()
 		sess.lastUsed = now
-		return sess.client, nil
+		return sess, nil
 	}
 	if sess, ok := p.sessions[key]; ok && sess.client != nil {
 		sess.client.Close()
 	}
 	p.sessions[key] = &serverSession{fingerprint: fp, client: client, lastUsed: now}
-	return client, nil
+	return p.sessions[key], nil
 }
 
 func (p *clientPool) evict(key string) {

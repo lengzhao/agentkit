@@ -17,6 +17,7 @@ import (
 	"strings"
 	"testing"
 
+	capsandbox "github.com/lengzhao/agentkit/cap/sandbox"
 	"github.com/lengzhao/agentkit/testing/agenttest"
 )
 
@@ -62,7 +63,12 @@ func sysintEnv(t *testing.T) (*Sandbox, string, string) {
 // combined output.
 func runSandboxed(t *testing.T, s *Sandbox, workDir, cmd string) (int, string) {
 	t.Helper()
-	argv, err := s.WrapArgv(context.Background(), workDir, []string{"bash", "-c", cmd})
+	return runSandboxedCtx(t, context.Background(), s, workDir, cmd)
+}
+
+func runSandboxedCtx(t *testing.T, ctx context.Context, s *Sandbox, workDir, cmd string) (int, string) {
+	t.Helper()
+	argv, err := s.WrapArgv(ctx, workDir, []string{"bash", "-c", cmd})
 	if err != nil {
 		t.Fatalf("WrapArgv: %v", err)
 	}
@@ -176,4 +182,36 @@ type brokenWorkspace struct{}
 
 func (brokenWorkspace) Resolve(context.Context, string) (string, error) {
 	return "", fmt.Errorf("workspace unavailable")
+}
+
+// S7: a per-call bind exposes exactly that directory, writable, for that call
+// only; sibling directories (other accounts) stay invisible.
+func TestSysintPerCallBindOnlyThatDirectory(t *testing.T) {
+	s, localA, _ := sysintEnv(t)
+	accounts := t.TempDir()
+	if real, err := filepath.EvalSymlinks(accounts); err == nil {
+		accounts = real
+	}
+	acctA, acctB := filepath.Join(accounts, "acct-a"), filepath.Join(accounts, "acct-b")
+	for _, d := range []string{acctA, acctB} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(acctB, "auth.json"), []byte("other-account"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := capsandbox.WithBinds(context.Background(), capsandbox.Bind{Path: acctA, Writable: true})
+	if code, out := runSandboxedCtx(t, ctx, s, localA, "echo tok > "+filepath.Join(acctA, "auth.json")+" && cat "+filepath.Join(acctA, "auth.json")); code != 0 || !strings.Contains(out, "tok") {
+		t.Fatalf("bound account must be writable, exit=%d out=%q", code, out)
+	}
+	if code, out := runSandboxedCtx(t, ctx, s, localA, "cat "+filepath.Join(acctB, "auth.json")); code == 0 || strings.Contains(out, "other-account") {
+		t.Fatalf("other account visible, exit=%d out=%q", code, out)
+	}
+	// Without the bind the account content is gone (an empty mount-point
+	// directory may remain in this tenant's own /tmp, since the test paths
+	// live under /tmp).
+	if code, out := runSandboxed(t, s, localA, "cat "+filepath.Join(acctA, "auth.json")); code == 0 || strings.Contains(out, "tok") {
+		t.Fatalf("bind leaked into a call without it, exit=%d out=%q", code, out)
+	}
 }

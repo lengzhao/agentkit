@@ -377,6 +377,44 @@ func (s *Sandbox) render(ctx context.Context) (*view, error) {
 	return v, nil
 }
 
+// renderCall is render plus the per-call binds carried by ctx
+// (capsandbox.WithBinds). They are applied to a copy, never to the cached view.
+// A bind that does not exist, is relative, or lies under a masked path fails
+// closed: the caller asked for it explicitly.
+func (s *Sandbox) renderCall(ctx context.Context) (*view, error) {
+	v, err := s.render(ctx)
+	if err != nil {
+		return nil, err
+	}
+	binds := capsandbox.BindsFromContext(ctx)
+	if len(binds) == 0 {
+		return v, nil
+	}
+	cp := *v
+	cp.roBinds = append([]string(nil), v.roBinds...)
+	cp.rwBinds = append([]string(nil), v.rwBinds...)
+	for _, b := range binds {
+		if !filepath.IsAbs(b.Path) {
+			return nil, fmt.Errorf("sandbox: bind %q is not an absolute path", b.Path)
+		}
+		p, err := cleanExisting(b.Path)
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: bind %q: %w", b.Path, err)
+		}
+		for _, h := range v.hidePaths {
+			if within(p, h) || within(h, p) {
+				return nil, fmt.Errorf("sandbox: bind %q overlaps masked path %q", b.Path, h)
+			}
+		}
+		if b.Writable {
+			cp.rwBinds = append(cp.rwBinds, p)
+		} else {
+			cp.roBinds = append(cp.roBinds, p)
+		}
+	}
+	return &cp, nil
+}
+
 // renderView renders the view for an already-resolved tenant root.
 func (s *Sandbox) renderView(ctx context.Context, tenantRoot string) (*view, error) {
 	globalRoot, err := resolveClean(ctx, s.workspace, "global:.")

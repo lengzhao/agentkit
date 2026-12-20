@@ -49,16 +49,52 @@ type Config struct {
 	// AuthHint overrides the user-facing guidance when ACP requires authentication,
 	// during connection, session creation, or a prompt. Secret values are never included.
 	AuthHint string `json:"authHint,omitempty"`
-	// LoginCommand, when set, contributes /acp-<id>-login: it runs this CLI
-	// login command (e.g. codex login --device-auth) in the same environment
-	// and sandbox as the ACP subprocess and returns its output (the link and
-	// one-time code) so the user can finish signing in on their own device.
-	LoginCommand []string `json:"loginCommand,omitempty"`
+	// Login, when its command is set, contributes /acp-<id>-login.
+	Login LoginConfig `json:"login,omitempty"`
+	// Account binds turns that name an account (metadata) to its hosted
+	// directory; login and status then act on that account.
+	Account AccountConfig `json:"account,omitempty"`
 	// Pool chooses the connection-lifetime policy. Defaults to ttl: connections
 	// stay warm (a cold CLI start costs seconds) but idle ones are reclaimed and
 	// the cache is capped. Hosts that mint a new session id per turn - a
 	// stateless scheduler - should set strategy none so nothing is cached at all.
 	Pool PoolConfig `json:"pool,omitempty"`
+}
+
+// Login input modes.
+const (
+	// LoginInputNone: the CLI finishes on its own once the user authorizes
+	// (device code). Default.
+	LoginInputNone = ""
+	// LoginInputStdin: the CLI reads the code the sign-in page shows from
+	// stdin; users submit it with /acp-<id>-login <code>.
+	LoginInputStdin = "stdin"
+)
+
+// LoginConfig describes a CLI login run by /acp-<id>-login in the same
+// environment and sandbox as the ACP subprocess. The command's output (the
+// link and any one-time code) is returned so the user can sign in on their
+// own device. CLI specifics stay here, not in code.
+type LoginConfig struct {
+	// Command is the CLI login command (e.g. codex login --device-auth).
+	Command []string `json:"command,omitempty"`
+	// Input is how the login completes: "" (on its own) or "stdin".
+	Input string `json:"input,omitempty"`
+	// StatusCommand, when set, verifies the sign-in: it must exit 0 after a
+	// login, and /acp-<id>-login status runs it when no login is pending.
+	StatusCommand []string `json:"statusCommand,omitempty"`
+	// Timeout bounds a pending login (Go duration, default 15m). Keep it
+	// within any request affinity window: a pending login lives in one process.
+	Timeout string `json:"timeout,omitempty"`
+	// Env adds variables for the login and status commands only (e.g. BROWSER).
+	Env map[string]string `json:"env,omitempty"`
+}
+
+func (l LoginConfig) timeout() time.Duration {
+	if d, err := time.ParseDuration(strings.TrimSpace(l.Timeout)); err == nil && d > 0 {
+		return d
+	}
+	return loginTimeout
 }
 
 // Deps holds injected capabilities for the ACP client side.
@@ -122,6 +158,23 @@ func (c *Config) Validate() error {
 	if len(c.Command) == 0 {
 		return fmt.Errorf("agent/acp-remote requires command")
 	}
+	login := c.Login
+	if len(login.Command) == 0 && (login.Input != "" || len(login.StatusCommand) > 0 || login.Timeout != "" || len(login.Env) > 0) {
+		return fmt.Errorf("agent/acp-remote login requires command")
+	}
+	switch login.Input {
+	case LoginInputNone, LoginInputStdin:
+	default:
+		return fmt.Errorf("agent/acp-remote login.input %q: want empty or %q", login.Input, LoginInputStdin)
+	}
+	if err := c.Account.validate(); err != nil {
+		return err
+	}
+	if t := strings.TrimSpace(login.Timeout); t != "" {
+		if d, err := time.ParseDuration(t); err != nil || d <= 0 {
+			return fmt.Errorf("agent/acp-remote login.timeout %q: want a positive Go duration", login.Timeout)
+		}
+	}
 	return nil
 }
 
@@ -169,7 +222,7 @@ func New(cfg Config, deps Deps) (agentkit.Agent, error) {
 		pool:           pool,
 		processCtx:     processCtx,
 		processCancel:  processCancel,
-		logins:         newLoginManager(),
+		logins:         newLoginManagerWithTimeout(cfg.Login.timeout()),
 	}, nil
 }
 

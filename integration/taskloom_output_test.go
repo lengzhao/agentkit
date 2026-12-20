@@ -13,6 +13,7 @@ import (
 )
 
 func TestIntegrationTaskloomOutputReaderAvailableWithoutFilesystemTools(t *testing.T) {
+	t.Setenv("TASKLOOM_AUTHORIZATION", "Bearer test-taskloom")
 	doc := presettest.Load(t, "presets/taskloom.yaml")
 	tools, _, err := build.Build[agentkit.ToolRuntime](context.Background(), doc.ToGraph(), "tools.taskloom")
 	if err != nil {

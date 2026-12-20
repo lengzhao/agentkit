@@ -63,7 +63,7 @@ func started(t *testing.T, f *fakeTaskloom, ids ...string) (*Platform, *clock, a
 	return p, c, ev
 }
 
-func TestTurnEndingUndeliveredIsContinued(t *testing.T) {
+func TestTurnEndingUndeliveredGetsOneReminder(t *testing.T) {
 	f := newFake()
 	f.commit("A", "alice", "comment", "please do A")
 	p, c, ev := started(t, f, "A")
@@ -74,18 +74,25 @@ func TestTurnEndingUndeliveredIsContinued(t *testing.T) {
 	if len(p.queue) != 0 {
 		t.Fatal("continued before the delay")
 	}
-	c.advance(119 * time.Second)
+	c.advance(p.poll - time.Second)
 	poll(t, p)
 	if len(p.queue) != 0 {
 		t.Fatal("continued before the delay")
 	}
 	c.advance(time.Second)
 	ev2, text := next(t, p, 1)
-	if !strings.Contains(text, "自动续跑（第 1 次）") || !strings.Contains(text, "任务 A") || !strings.Contains(text, "read_task") || !strings.Contains(text, "ask") {
+	if !strings.Contains(text, "收尾提醒") || !strings.Contains(text, "任务 A") || !strings.Contains(text, "read_task") || !strings.Contains(text, "ask") {
 		t.Fatalf("continuation text: %q", text)
 	}
 	if rctx.ResolveEnvelope(ev2, rctx.RoutePolicy{}).Conversation != rctx.ResolveEnvelope(ev, rctx.RoutePolicy{}).Conversation {
-		t.Fatal("continuation must go to the task's own session")
+		t.Fatal("reminder changed conversation")
+	}
+	end(t, p, ev2, capsession.TurnEndData{})
+	poll(t, p)
+	c.advance(time.Hour)
+	poll(t, p)
+	if len(p.queue) > 0 || p.tasks["A"].work.Status != "unfinished" {
+		t.Fatal("reminder repeated", p.tasks["A"].work)
 	}
 }
 
@@ -119,128 +126,7 @@ func TestNotContinuedWhenNoLongerWaitingOnAgent(t *testing.T) {
 	}
 }
 
-func TestIdleTurnsBackOffThenPause(t *testing.T) {
-	f := newFake()
-	p, c, ev := started(t, f, "A")
-	f.commit("A", "bot", "question", "which network?")
-	delays := []time.Duration{}
-	for i := 0; i < 4; i++ {
-		end(t, p, ev, capsession.TurnEndData{})
-		poll(t, p)
-		due := p.tasks["A"].cont.due
-		if due.IsZero() {
-			break
-		}
-		delays = append(delays, due.Sub(c.now()))
-		c.advance(due.Sub(c.now()))
-		var text string
-		if ev, text = next(t, p, 1); text == "" {
-			t.Fatalf("round %d not continued", i+1)
-		}
-	}
-	// Turn 1 made progress (120s); idle turns then double: 240s, 480s; the third idle turn pauses.
-	want := []time.Duration{120 * time.Second, 240 * time.Second, 480 * time.Second}
-	if len(delays) != len(want) {
-		t.Fatalf("delays %v, want %v", delays, want)
-	}
-	for i := range want {
-		if delays[i] != want[i] {
-			t.Fatalf("delays %v, want %v", delays, want)
-		}
-	}
-	if !p.tasks["A"].cont.paused {
-		t.Fatal("not paused after three idle turns")
-	}
-	c.advance(24 * time.Hour)
-	if _, text := next(t, p, 2); text != "" {
-		t.Fatalf("woke while paused: %q", text)
-	}
-
-	// Someone writes: an ordinary wake, and continuation starts over.
-	f.commit("A", "alice", "comment", "any news?")
-	ev, text := next(t, p, 2)
-	if !strings.Contains(text, "any news?") {
-		t.Fatalf("ordinary wake: %q", text)
-	}
-	end(t, p, ev, capsession.TurnEndData{})
-	poll(t, p)
-	if st := p.tasks["A"].cont; st.paused || st.due.IsZero() {
-		t.Fatalf("continuation did not start over: %+v", st)
-	}
-}
-
-func TestProgressKeepsBaseDelayUntilRoundLimit(t *testing.T) {
-	f := newFake()
-	p, c, ev := started(t, f, "A")
-	p.cfg.ContinueMaxRounds = 3
-	rounds := 0
-	for i := 0; i < 10; i++ {
-		f.add("A", commitView{Author: "bot", Kind: "comment", Body: "report", Files: []string{"f1"}})
-		end(t, p, ev, capsession.TurnEndData{})
-		poll(t, p)
-		due := p.tasks["A"].cont.due
-		if due.IsZero() {
-			break
-		}
-		if d := due.Sub(c.now()); d != 120*time.Second {
-			t.Fatalf("progress should keep the base delay, got %v", d)
-		}
-		c.advance(due.Sub(c.now()))
-		var text string
-		if ev, text = next(t, p, 1); text == "" {
-			t.Fatal("not continued")
-		}
-		rounds++
-	}
-	if rounds != 3 || !p.tasks["A"].cont.paused {
-		t.Fatalf("rounds %d paused %v, want 3 rounds then pause", rounds, p.tasks["A"].cont.paused)
-	}
-}
-
-// A blocked task whose Agent only writes "still waiting" each round must not
-// keep continuing until the round limit: bare comments are not progress.
-func TestBareCommentsAreNotProgress(t *testing.T) {
-	f := newFake()
-	p, c, ev := started(t, f, "A")
-	turns := 0
-	for i := 0; i < 10; i++ {
-		f.commit("A", "bot", "comment", "仍在等待……")
-		end(t, p, ev, capsession.TurnEndData{Steps: 2})
-		poll(t, p)
-		turns++
-		due := p.tasks["A"].cont.due
-		if due.IsZero() {
-			break
-		}
-		c.advance(due.Sub(c.now()))
-		var text string
-		if ev, text = next(t, p, 1); text == "" {
-			t.Fatal("not continued")
-		}
-	}
-	if turns != 3 || !p.tasks["A"].cont.paused {
-		t.Fatalf("turns %d paused %v, want pause after 3 bare-comment turns", turns, p.tasks["A"].cont.paused)
-	}
-}
-
-func TestAdvances(t *testing.T) {
-	for _, tc := range []struct {
-		c    commitView
-		want bool
-	}{
-		{commitView{Kind: "comment", Body: "still waiting"}, false},
-		{commitView{Kind: "comment", Files: []string{"f"}}, true},
-		{commitView{Kind: "comment", Links: []struct{ URL string }{{URL: "https://x"}}}, true},
-		{commitView{Kind: "question"}, true},
-		{commitView{Kind: "result"}, true},
-	} {
-		if got := advances(tc.c); got != tc.want {
-			t.Errorf("advances(%+v) = %v, want %v", tc.c, got, tc.want)
-		}
-	}
-}
-
-func TestCancelledTurnIsNotContinuedFailedCountsIdle(t *testing.T) {
+func TestCancelledTurnIsNotContinuedFailedBacksOff(t *testing.T) {
 	f := newFake()
 	p, c, ev := started(t, f, "A")
 	end(t, p, ev, capsession.TurnEndData{Cancelled: true})
@@ -255,9 +141,9 @@ func TestCancelledTurnIsNotContinuedFailedCountsIdle(t *testing.T) {
 	f.commit("A", "bot", "result", "trying")
 	end(t, p, ev, capsession.TurnEndData{Failed: true})
 	poll(t, p)
-	st := p.tasks["A"].cont
-	if st.idle != 1 || st.due.Sub(c.now()) != 240*time.Second {
-		t.Fatalf("failed turn should count as idle: %+v", st)
+	st := p.tasks["A"].work
+	if st.Retries != 1 || st.Due.Sub(c.now()) != 10*time.Second {
+		t.Fatalf("failed turn should back off: %+v", st)
 	}
 }
 
@@ -305,7 +191,7 @@ func TestPrefixedChannelMatchesTask(t *testing.T) {
 	_ = p.Send(context.Background(), agentkit.OutboundEvent{Route: route, Type: agentkit.EventTurnEnd, Data: raw})
 	poll(t, p)
 	c.advance(time.Hour)
-	if _, text := next(t, p, 1); !strings.Contains(text, "自动续跑") {
+	if _, text := next(t, p, 1); !strings.Contains(text, "收尾提醒") {
 		t.Fatalf("prefixed channel not matched: %q", text)
 	}
 }
@@ -344,5 +230,166 @@ func TestConfigValidatesContinuation(t *testing.T) {
 		if err := tc.cfg.Validate(); (err == nil) != tc.ok {
 			t.Fatalf("%+v: err=%v", tc.cfg, err)
 		}
+	}
+}
+
+func TestNewActionFeedDeduplicatesAndStops(t *testing.T) {
+	f := newFake()
+	p := newTestPlatform(t, f)
+	e := change{TaskID: "A", Kind: "task.changed", Sequence: 7, Action: "ready"}
+	p.routeChange(e)
+	p.routeChange(e)
+	e.Sequence++
+	p.routeChange(e)
+	if len(p.queue) != 1 {
+		t.Fatal(len(p.queue))
+	}
+	e.Action = "stop"
+	e.Sequence++
+	p.routeChange(e)
+	p.routeChange(change{TaskID: "A", Action: "ready", Sequence: 8})
+	if len(p.queue) != 0 || p.tasks["A"].work.Status != "stopped" {
+		t.Fatal("stale delivery after stop")
+	}
+}
+func TestRecoveryJournal(t *testing.T) {
+	f := newFake()
+	p, c, ev := started(t, f, "A")
+	p.cfg.StateDir = t.TempDir()
+	p.journal = p.cfg.StateDir + "/cursor"
+	end(t, p, ev, capsession.TurnEndData{Failed: true})
+	poll(t, p)
+	for _, delay := range []time.Duration{10 * time.Second, time.Minute, 5 * time.Minute} {
+		c.advance(delay)
+		ev, text := next(t, p, 2)
+		if !strings.Contains(text, "上次执行异常") {
+			t.Fatal(text)
+		}
+		end(t, p, ev, capsession.TurnEndData{Failed: true})
+		poll(t, p)
+	}
+	if p.tasks["A"].work.Status != "failed" || len(p.queue) != 0 {
+		t.Fatal("retry budget")
+	}
+}
+func TestRestartDoesNotReplayRunningOrHandled(t *testing.T) {
+	f := newFake()
+	f.set(func() { forMe("A", "B")(f) })
+	p := newTestPlatform(t, f)
+	p.cfg.StateDir = t.TempDir()
+	ev, _ := next(t, p, 1)
+	end(t, p, ev, capsession.TurnEndData{Cancelled: true})
+	poll(t, p)
+	next(t, p, 1)
+	q := newPlatform(p.cfg, p.api)
+	if err := q.start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(q.queue) != 0 || q.tasks["A"].work.Status != "stopped" || q.tasks["B"].work.Status != "interrupted" {
+		t.Fatal(q.tasks, q.queue)
+	}
+}
+
+func TestHumanWaitWithdrawsQueuedWake(t *testing.T) {
+	p := newTestPlatform(t, newFake())
+	p.routeChange(change{TaskID: "A", Sequence: 1, Action: "ready"})
+	p.routeChange(change{TaskID: "A", Sequence: 2, Action: "update", Reason: "task.wait"})
+	if p.queuedFor("A") || p.state("A").work.Status != "waiting" {
+		t.Fatal("waiting task remains scheduled")
+	}
+}
+
+func TestRevokedQueuedTask(t *testing.T) {
+	f := newFake()
+	p := newTestPlatform(t, f)
+	f.set(func() { f.gone["A"] = true })
+	p.routeChange(change{TaskID: "A", Sequence: 1, Action: "ready"})
+	if err := p.applyPage(context.Background(), changePage{Cursor: "2", Changes: []change{{Kind: "access.changed", Sequence: 2}}}); err != nil {
+		t.Fatal(err)
+	}
+	if p.queuedFor("A") || p.state("A").work.Status != "stopped" {
+		t.Fatal("revoked wake still scheduled")
+	}
+}
+func TestRepeatedStopKeepsSingleControl(t *testing.T) {
+	p, _, _ := started(t, newFake(), "A")
+	for i := int64(100); i < 102; i++ {
+		p.routeChange(change{TaskID: "A", Sequence: i, Action: "stop"})
+	}
+	if len(p.queue) != 1 {
+		t.Fatalf("stop events left=%d", len(p.queue))
+	}
+}
+func TestRestartOutsideInboxPreservesInterruption(t *testing.T) {
+	f := newFake()
+	f.set(func() { forMe("A")(f) })
+	p := newTestPlatform(t, f)
+	p.cfg.StateDir = t.TempDir()
+	next(t, p, 1)
+	f.set(func() { f.inbox = nil })
+	q := newPlatform(p.cfg, p.api)
+	if err := q.start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	q.routeChange(change{TaskID: "A", Sequence: 100, Action: "ready", Reason: "wait.released"})
+	if q.queuedFor("A") {
+		t.Fatalf("unknown execution replayed, status=%s", q.state("A").work.Status)
+	}
+}
+func TestUnauthorizedTurnEndDoesNotRetry(t *testing.T) {
+	p, _, ev := started(t, newFake(), "A")
+	end(t, p, ev, capsession.TurnEndData{Failed: true, StopReason: "unauthorized"})
+	if err := p.recoverEnds(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if p.state("A").work.Status != "failed" {
+		t.Fatal("auth failure retried")
+	}
+}
+
+func TestReadyCannotBypassBackoff(t *testing.T) {
+	p, _, ev := started(t, newFake(), "A")
+	end(t, p, ev, capsession.TurnEndData{Failed: true})
+	poll(t, p)
+	before := p.state("A").work
+	p.routeChange(change{TaskID: "A", Sequence: 12, Action: "ready"})
+	after := p.state("A").work
+	if after.Status != "retry" || after.Retries != 1 || after.Due != before.Due || p.queuedFor("A") {
+		t.Fatal(after)
+	}
+}
+func TestStopRequiresConfirmation(t *testing.T) {
+	p, _, ev := started(t, newFake(), "A")
+	p.routeChange(change{TaskID: "A", Sequence: 10, Action: "stop"})
+	if p.state("A").work.Status != "stopping" {
+		t.Fatal("premature stop")
+	}
+	next(t, p, 1)
+	end(t, p, ev, capsession.TurnEndData{Cancelled: true})
+	poll(t, p)
+	if p.state("A").work.Status != "stopped" {
+		t.Fatal("stop unconfirmed")
+	}
+}
+
+func TestExplicitWaitOutsideInbox(t *testing.T) {
+	f := newFake()
+	p, c, ev := started(t, f, "A")
+	f.set(func() { f.inbox = nil; f.waitingTask = "A" })
+	end(t, p, ev, capsession.TurnEndData{})
+	poll(t, p)
+	c.advance(time.Hour)
+	poll(t, p)
+	if w := p.state("A").work; !w.Waiting || w.Status != "waiting" || p.queuedFor("A") {
+		t.Fatal(w)
+	}
+}
+func TestErrorCannotConfirmStop(t *testing.T) {
+	p, _, ev := started(t, newFake(), "A")
+	p.routeChange(change{TaskID: "A", Sequence: 11, Action: "stop"})
+	p.Send(context.Background(), agentkit.OutboundEvent{Route: ev.Envelope.Route, Type: "error", Data: json.RawMessage(`{"error":"connection lost"}`)})
+	poll(t, p)
+	if p.state("A").work.Status != "stopping" {
+		t.Fatal("transport error confirmed stop")
 	}
 }
