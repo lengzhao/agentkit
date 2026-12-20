@@ -2,6 +2,7 @@ package acpremote
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -530,5 +531,44 @@ func TestRedactLoginCodePieces(t *testing.T) {
 	out := redactLoginCode("got abcdefgh1234#statexyz99 and abcdefgh1234 then statexyz99 / ab", "abcdefgh1234#statexyz99")
 	if strings.Contains(out, "abcdefgh1234") || strings.Contains(out, "statexyz99") || !strings.Contains(out, "ab") {
 		t.Fatalf("out = %q", out)
+	}
+}
+
+func TestLoginSubmitOncePerProcess(t *testing.T) {
+	t.Parallel()
+	m := testLoginManager(t)
+	m.settle = time.Millisecond
+	m.submitWait = 50 * time.Millisecond
+	ctx := t.Context()
+	start := func() {
+		t.Helper()
+		if _, err := m.Start(ctx, "k", loginScript(t, "echo https://example.org/auth; read code; echo received-$code; sleep 30")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start()
+	for _, bad := range []string{"", "a b", "a\nb", strings.Repeat("a", loginCodeMax+1)} {
+		if _, _, _, err := m.Submit(ctx, "k", bad); !errors.Is(err, errInvalidLoginCode) {
+			t.Fatalf("invalid input: %v", err)
+		}
+	}
+	results := make(chan error, 2)
+	for _, code := range []string{"first-code", "second-code"} {
+		go func() { _, _, _, err := m.Submit(ctx, "k", code); results <- err }()
+	}
+	a, b := <-results, <-results
+	if a == nil {
+		a, b = b, a
+	}
+	if !errors.Is(a, errLoginSubmitted) || b != nil {
+		t.Fatalf("concurrent submit: %v, %v", a, b)
+	}
+	status := waitLoginStatus(t, m, "k", "received-")
+	if !strings.Contains(status, "received-[code]") || strings.Contains(status, "first-code") || strings.Contains(status, "second-code") {
+		t.Fatal("authorization code not redacted")
+	}
+	start()
+	if _, _, _, err := m.Submit(ctx, "k", "new-code"); err != nil {
+		t.Fatal(err)
 	}
 }
