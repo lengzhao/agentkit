@@ -74,7 +74,7 @@ type Config struct {
 	UnknownCardAction         string            `json:"unknownCardAction"` // forward (default) | ignore
 	CardSubmissionTTL         string            `json:"cardSubmissionTTL"` // positive duration; default 24h
 	// ForwardEventsToAgent 列出直转 agent 处理的自定义事件类型
-	// （如 drive.file.created_v1）。事件序列化为一条 inbound 消息；
+	// （如 drive.file.created_v1）。不支持 event_type:agentId，指定 Agent 请使用 eventRoutes。事件序列化为一条 inbound 消息；
 	// 默认按 event_id 分配独立 session；开启 dmThreadMode 后，仅用户身份事件
 	// 创建 DM 根消息并使用话题 session，供后续用户回复续接。
 	// 回复仍按事件上下文：带 chat_id 回群，只带 user_id 回 p2p，都无则
@@ -117,6 +117,11 @@ func (c *Config) Validate() error {
 	case "", "forward", "ignore":
 	default:
 		return fmt.Errorf("platform feishu/lark unknownCardAction must be forward or ignore, got %q", c.UnknownCardAction)
+	}
+	for _, kind := range c.ForwardEventsToAgent {
+		if strings.Contains(kind, ":") {
+			return fmt.Errorf("platform feishu/lark forwardEventsToAgent expects an event type without :agentId, use eventRoutes with agentId to select an agent")
+		}
 	}
 	reserved := append([]string(nil), c.ForwardEventsToAgent...)
 	reserved = append(reserved, "im.message.receive_v1", "im.message.recalled_v1", "im.message.message_read_v1", "im.chat.access_event.bot_p2p_chat_entered_v1", "p2p_chat_create", "im.message.reaction.created_v1", "im.message.reaction.deleted_v1", "card.action.trigger", "application.bot.menu_v6")

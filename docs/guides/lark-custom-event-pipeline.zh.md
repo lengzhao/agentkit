@@ -2,7 +2,7 @@
 
 Feishu/Lark 平台负责事件接收、解析、去重、路由和入站消息组装；owner、租户策略等业务判断由 `deps.inboundPolicy` 插件负责。不新增独立 ForwardGate 接口。
 
-新增按事件类型可选指定 Agent 的 `eventRoutes` 见[最小平台事件投递](platform-event-delivery.zh.md)。原有配置语义保持兼容。
+新增按事件类型可选指定 Agent 的 `eventRoutes` 见[最小平台事件投递](platform-event-delivery.zh.md)。原有纯事件名列表继续可用。
 
 ## 配置
 
@@ -21,7 +21,13 @@ platform.default:
     workspace: workspace.default
 ```
 
-`forwardEventsToAgent` 列出需要转发的事件类型。Agent 选择沿用现有平台与 Loop/Runner 路由。
+`forwardEventsToAgent` 列出需要转发的事件类型。默认沿用平台与 Loop/Runner 路由。启动时会拒绝 `minutes.minute.generated_v1:claude` 这类写法。要指定 Agent，请从原列表移除该项，在同一平台的 `config` 下改用以下配置。
+
+```yaml
+eventRoutes:
+  minutes.minute.generated_v1:
+    agentId: claude
+```
 
 ## 处理顺序
 
