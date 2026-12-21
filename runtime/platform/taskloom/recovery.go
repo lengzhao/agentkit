@@ -39,6 +39,17 @@ func (p *Platform) routeChange(x change) {
 		return
 	}
 	id := x.TaskID
+	// Wider project visibility includes control events for other actors.
+	// Only a server ready action can create local work.
+	switch x.Action {
+	case "ready":
+	case "stop", "update":
+		if p.tasks[id] == nil {
+			return
+		}
+	default:
+		return
+	}
 	st := p.state(id)
 	if x.Sequence <= st.work.Sequence {
 		return
