@@ -526,3 +526,13 @@ func TestRoleOnDispatchAndRecovery(t *testing.T) {
 		t.Fatal("role persisted to journal")
 	}
 }
+
+func TestVisibleProjectEventsDoNotCreateWork(t *testing.T) {
+	p := &Platform{tasks: map[string]*taskState{}}
+	for _, a := range []string{"", "update", "stop", "future"} {
+		p.routeChange(change{TaskID: "sibling", Action: a, Sequence: 12})
+	}
+	if len(p.tasks) != 0 || len(p.queue) != 0 {
+		t.Fatal("unrelated change created work")
+	}
+}
