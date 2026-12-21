@@ -230,3 +230,23 @@ func TestSysintMappedCall(t *testing.T) {
 		}
 	}
 }
+
+func TestSysintPreserveIdentityNestedSandbox(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Fatal("preserveIdentity sysint requires a non-root runner")
+	}
+	base, local, _ := sysintEnv(t)
+	svc, err := New(Config{Mode: ModeBwrap, PreserveIdentity: true, TmpBase: t.TempDir()}, Deps{Workspace: base.workspace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := svc.(*Sandbox)
+	code, out := runSandboxed(t, s, local, `bwrap --unshare-user --unshare-pid --ro-bind / / --proc /proc -- bash -c 'printf NESTED_OK'`)
+	if code != 0 || out != "NESTED_OK" {
+		t.Fatalf("nested sandbox exit=%d output=%q", code, out)
+	}
+	code, out = runSandboxed(t, s, local, `printf OWN > own.txt && test "$(cat own.txt)" = OWN && test "$(grep -Ec '^Cap(Eff|Bnd):[[:space:]]+0+$' /proc/self/status)" = 2 && ! touch /outside-root && ! cat ../tenant-b/neighbor-secret.txt`)
+	if code != 0 {
+		t.Fatalf("isolation exit=%d output=%q", code, out)
+	}
+}

@@ -45,6 +45,12 @@ var defaultSecretFiles = []string{"secrets.enc.json"}
 // enforcement) plus the bwrap-mechanism knobs (mode/systemBinds/tmpBase/
 // probe-failure policy).
 type Config struct {
+	// PreserveIdentity keeps the caller UID/GID inside the user namespace,
+	// allowing nested sandboxes without mapping the caller to namespace root.
+	// Requires a non-root caller and native bwrap --remount-ro support.
+	// Explicitly enabling this option always fails closed, including mode=auto.
+	PreserveIdentity bool `json:"preserveIdentity"`
+
 	Mode              string `json:"mode"`
 	FailIfUnavailable *bool  `json:"failIfUnavailable"`
 	// Env marks the deployment environment: "prod"/"production" upgrades
@@ -158,16 +164,17 @@ func init() {
 // Sandbox is the tenant sandbox view; tenant identity is resolved from ctx on
 // every call.
 type Sandbox struct {
-	workspace   workspace.Service
-	roBinds     []string
-	rwBinds     []string
-	hidePaths   []string
-	systemBinds []string
-	on          bool
-	tmpBase     string
-	secretFiles []string
-	homeRef     string
-	maps        []MapConfig
+	workspace        workspace.Service
+	roBinds          []string
+	rwBinds          []string
+	hidePaths        []string
+	systemBinds      []string
+	on               bool
+	preserveIdentity bool
+	tmpBase          string
+	secretFiles      []string
+	homeRef          string
+	maps             []MapConfig
 	// procBind=true uses --ro-bind /proc /proc instead of --proc /proc: when
 	// the container's /proc has locked mounts (e.g. Docker masks /proc/kcore by
 	// default) the kernel rejects a fresh procfs mount in the new pid
@@ -231,6 +238,9 @@ func New(cfg Config, d Deps) (capsandbox.Service, error) {
 		return nil, err
 	}
 	mode := strings.TrimSpace(cfg.Mode)
+	if cfg.PreserveIdentity && (mode == ModeOff || os.Getuid() <= 0) {
+		return nil, fmt.Errorf("sandbox/bwrap: preserveIdentity requires enabled sandbox and non-root caller")
+	}
 
 	// In production, auto is treated as bwrap (fail closed) so a misconfig
 	// cannot silently run unsandboxed.
@@ -246,9 +256,12 @@ func New(cfg Config, d Deps) (capsandbox.Service, error) {
 	procBind := false
 	roFloorFlag := false
 	if effectiveMode != ModeOff {
-		pb, rf, err := probeBwrap()
+		pb, rf, err := probeBwrapIdentity(cfg.PreserveIdentity)
 		switch {
 		case err == nil:
+			if cfg.PreserveIdentity && !rf {
+				return nil, fmt.Errorf("sandbox/bwrap: preserveIdentity requires native --remount-ro (fail closed)")
+			}
 			on = true
 			procBind = pb
 			roFloorFlag = rf
@@ -258,7 +271,7 @@ func New(cfg Config, d Deps) (capsandbox.Service, error) {
 			if !rf {
 				slog.Warn("sandbox/bwrap: bwrap --remount-ro unavailable, fall back to in-sandbox remount script (may be denied by LSM; the script fails closed and commands will not run)")
 			}
-		case effectiveMode == ModeBwrap && (cfg.FailIfUnavailable == nil || *cfg.FailIfUnavailable):
+		case cfg.PreserveIdentity || effectiveMode == ModeBwrap && (cfg.FailIfUnavailable == nil || *cfg.FailIfUnavailable):
 			return nil, fmt.Errorf("sandbox/bwrap: bwrap unavailable (fail closed): %w", err)
 		default:
 			slog.Warn("sandbox/bwrap: bwrap unavailable, sandbox disabled", "mode", mode, "err", err)
@@ -279,18 +292,19 @@ func New(cfg Config, d Deps) (capsandbox.Service, error) {
 		secretFiles = defaultSecretFiles
 	}
 	s := &Sandbox{
-		workspace:   d.Workspace,
-		roBinds:     cfg.RoBinds,
-		rwBinds:     cfg.RwBinds,
-		hidePaths:   cfg.HidePaths,
-		systemBinds: cfg.SystemBinds,
-		on:          on,
-		procBind:    procBind,
-		roFloorFlag: roFloorFlag,
-		tmpBase:     tmpBase,
-		secretFiles: secretFiles,
-		homeRef:     strings.TrimSpace(cfg.HomeRef),
-		maps:        cfg.Maps,
+		workspace:        d.Workspace,
+		roBinds:          cfg.RoBinds,
+		rwBinds:          cfg.RwBinds,
+		hidePaths:        cfg.HidePaths,
+		systemBinds:      cfg.SystemBinds,
+		on:               on,
+		preserveIdentity: cfg.PreserveIdentity,
+		procBind:         procBind,
+		roFloorFlag:      roFloorFlag,
+		tmpBase:          tmpBase,
+		secretFiles:      secretFiles,
+		homeRef:          strings.TrimSpace(cfg.HomeRef),
+		maps:             cfg.Maps,
 	}
 	if s.homeRef == "host" {
 		slog.Warn("sandbox/bwrap: homeRef=host exposes the host home read-only; intended for single-tenant trusted setups")

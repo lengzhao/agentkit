@@ -1084,6 +1084,7 @@ Keep each section concise. Preserve exact file paths, function names, and error 
 
 | config 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
+| `preserveIdentity` | `bool` | — | PreserveIdentity keeps the caller UID/GID inside the user namespace, allowing nested sandboxes without mapping the caller to namespace root. Requires a non-root caller and native bwrap --remount-ro support. Explicitly enabling this option always fails closed, including mode=auto. |
 | `mode` | `string` | `auto` |  |
 | `failIfUnavailable` | `*bool` | — |  |
 | `env` | `string` | — | Env marks the deployment environment: "prod"/"production" upgrades mode=auto to fail-closed bwrap, so a misconfig cannot silently run unsandboxed in production. Explicit config, no implicit env detection. |
