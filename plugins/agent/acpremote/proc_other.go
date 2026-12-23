@@ -14,3 +14,6 @@ func terminateProcessGroup(cmd *exec.Cmd) {
 	}
 	_ = cmd.Process.Kill()
 }
+
+// Require proof of group exit before automatic continuation after forceful cleanup.
+func groupExited(cmd *exec.Cmd) bool { return false }

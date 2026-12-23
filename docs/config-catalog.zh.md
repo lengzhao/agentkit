@@ -41,6 +41,8 @@
 
 | config 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
+| `promptIdleTimeout` | `string` | — | PromptIdleTimeout bounds silence outside tools and permission requests (default 10m, 0 disables). |
+| `cancelGrace` | `string` | — | CancelGrace is the time to wait for a stalled prompt to stop before process cleanup (default 15s). |
 | `id` | `agentkit.AgentID` | `acp` | ID is the agent id referenced by loop.defaultAgent. |
 | `model` | `string` | — | Model and Effort require matching ACP config options on new and restored sessions. |
 | `effort` | `string` | — |  |

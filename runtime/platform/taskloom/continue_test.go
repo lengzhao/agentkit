@@ -63,7 +63,7 @@ func started(t *testing.T, f *fakeTaskloom, ids ...string) (*Platform, *clock, a
 	return p, c, ev
 }
 
-func TestTurnEndingUndeliveredGetsOneReminder(t *testing.T) {
+func TestTurnEndingUndeliveredGetsBoundedContinuation(t *testing.T) {
 	f := newFake()
 	f.commit("A", "alice", "comment", "please do A")
 	p, c, ev := started(t, f, "A")
@@ -89,6 +89,20 @@ func TestTurnEndingUndeliveredGetsOneReminder(t *testing.T) {
 	}
 	end(t, p, ev2, capsession.TurnEndData{})
 	poll(t, p)
+	for _, delay := range []time.Duration{2 * time.Minute, 4 * time.Minute} {
+		c.advance(delay - time.Second)
+		poll(t, p)
+		if len(p.queue) != 0 {
+			t.Fatal("premature continuation")
+		}
+		c.advance(time.Second)
+		follow, msg := next(t, p, 1)
+		if !strings.Contains(msg, "子代理") || !strings.Contains(msg, "read_task") {
+			t.Fatalf("missing continuation: %q", msg)
+		}
+		end(t, p, follow, capsession.TurnEndData{})
+		poll(t, p)
+	}
 	c.advance(time.Hour)
 	poll(t, p)
 	if len(p.queue) > 0 || p.tasks["A"].work.Status != "unfinished" {

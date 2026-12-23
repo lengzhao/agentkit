@@ -215,6 +215,7 @@ func (p *Platform) Receive(ctx context.Context) (agentkit.MessageEvent, error) {
 				}
 			}
 			if !q.control {
+				q.ev.Message.Content[0].Text += "\n如使用子代理，请在本轮等待并核验结果再结束，避免子代理随会话退出而中断。"
 				st.work.Status = "running"
 				st.work.Updated = p.now()
 			}
@@ -467,6 +468,7 @@ func (p *Platform) wakeIfNew(ctx context.Context, it pending) error {
 	if st.work.Status != "running" {
 		st.work.Status = "queued"
 		st.work.Reminded = false
+		st.work.Continuations = 0
 	}
 	st.work.Waiting = false
 	st.work.Updated = p.now()

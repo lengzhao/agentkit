@@ -43,3 +43,20 @@ func terminateProcessGroup(cmd *exec.Cmd) {
 	time.Sleep(200 * time.Millisecond)
 	_ = syscall.Kill(-pgid, syscall.SIGKILL)
 }
+
+// Require proof of group exit before automatic continuation after forceful cleanup.
+func groupExited(cmd *exec.Cmd) bool {
+	if cmd == nil || cmd.Process == nil {
+		return false
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		if syscall.Kill(-cmd.Process.Pid, 0) == syscall.ESRCH {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

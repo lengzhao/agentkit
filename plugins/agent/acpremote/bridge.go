@@ -30,6 +30,9 @@ type sessionUpdateConsumer interface {
 }
 
 type turnState struct {
+	watch     *promptWatch
+	remote    acp.SessionId
+	proc      *subprocess
 	ctx       context.Context
 	emitter   sessionUpdateConsumer
 	sessionID agentkit.SessionID
@@ -234,6 +237,11 @@ func resolveACPCwd(ctx context.Context, ws workspace.Service, cfg Config) (strin
 }
 
 func (b *bridge) ensureSession(ctx context.Context, sessionID agentkit.SessionID, agentID agentkit.AgentID, sessionStore agentkit.SessionStore, replay bool) (acp.SessionId, error) {
+	return b.openSession(ctx, sessionID, agentID, sessionStore, replay, "")
+}
+
+// A nonempty required ID disallows fallback to a new session during automatic recovery.
+func (b *bridge) openSession(ctx context.Context, sessionID agentkit.SessionID, agentID agentkit.AgentID, sessionStore agentkit.SessionStore, replay bool, required acp.SessionId) (acp.SessionId, error) {
 	if err := b.sessionMu.Lock(ctx); err != nil {
 		return "", err
 	}
@@ -255,6 +263,9 @@ func (b *bridge) ensureSession(ctx context.Context, sessionID agentkit.SessionID
 		return "", err
 	}
 	if session := proc.session.Load(); session != nil {
+		if required != "" && session.remote != required {
+			return "", fmt.Errorf("ACP session changed during recovery")
+		}
 		if session.local != sessionID {
 			return "", fmt.Errorf("ACP bridge belongs to session %q, not %q", session.local, sessionID)
 		}
@@ -283,7 +294,7 @@ func (b *bridge) ensureSession(ctx context.Context, sessionID agentkit.SessionID
 
 	if bind, ok, err := loadACPSessionBind(ctx, b.fs, bindPath); err != nil {
 		return "", err
-	} else if ok && bind.ProcessScope == proc.scope && bind.Cwd == cwd && bind.ContextEpoch == execution.Epoch {
+	} else if ok && (required == "" || required == bind.ACPSessionID) && bind.ProcessScope == proc.scope && bind.Cwd == cwd && bind.ContextEpoch == execution.Epoch {
 		restorer := b.sessionRestore
 		if restorer == nil {
 			restorer = acpclient.NewRestorer(acpclient.StrategyResume)
@@ -310,6 +321,9 @@ func (b *bridge) ensureSession(ctx context.Context, sessionID agentkit.SessionID
 		}
 	}
 
+	if required != "" {
+		return "", fmt.Errorf("cannot resume original ACP session %s", required)
+	}
 	defaults, err := b.globalDefaults.load(ctx)
 	if err != nil {
 		return "", err
@@ -414,6 +428,12 @@ func (c *bridgeClient) SessionUpdate(ctx context.Context, params acp.SessionNoti
 	if turn == nil || turn.emitter == nil {
 		return nil
 	}
+	if turn.watch != nil {
+		if turn.proc == nil || turn.proc.client != c || turn.remote != params.SessionId {
+			return nil
+		}
+		turn.watch.update(params.Update)
+	}
 	return turn.emitter.consume(params)
 }
 
@@ -436,6 +456,15 @@ func (c *bridgeClient) RequestPermission(ctx context.Context, params acp.Request
 	turn := c.bridge.currentTurn()
 	if turn == nil {
 		return denyPermission(params), nil
+	}
+	if turn.watch != nil {
+		if turn.proc == nil || turn.proc.client != c || turn.remote != params.SessionId {
+			return denyPermission(params), nil
+		}
+		if !turn.watch.approval(1) {
+			return denyPermission(params), nil
+		}
+		defer turn.watch.approval(-1)
 	}
 	if c.bridge.cfg.AutoApprove {
 		return autoApprovePermission(params), nil

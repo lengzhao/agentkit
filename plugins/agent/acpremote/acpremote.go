@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	acp "github.com/coder/acp-go-sdk"
 	"github.com/lengzhao/agentkit"
 	capacp "github.com/lengzhao/agentkit/cap/acp"
 	"github.com/lengzhao/agentkit/cap/filesystem"
@@ -23,6 +24,10 @@ import (
 
 // Config configures a remote ACP agent subprocess (Claude Code, Cursor CLI, etc.).
 type Config struct {
+	// PromptIdleTimeout bounds silence outside tools and permission requests (default 10m, 0 disables).
+	PromptIdleTimeout string `json:"promptIdleTimeout,omitempty"`
+	// CancelGrace is the time to wait for a stalled prompt to stop before process cleanup (default 15s).
+	CancelGrace string `json:"cancelGrace,omitempty"`
 	// ID is the agent id referenced by loop.defaultAgent.
 	ID agentkit.AgentID `json:"id"`
 	// Model and Effort require matching ACP config options on new and restored sessions.
@@ -157,10 +162,31 @@ func (c *Config) SetDefaults() {
 	}
 }
 
+func (c Config) watchTimeouts() (time.Duration, time.Duration, error) {
+	idle, grace := 10*time.Minute, 15*time.Second
+	var err error
+	if c.PromptIdleTimeout != "" {
+		idle, err = time.ParseDuration(c.PromptIdleTimeout)
+		if err != nil || idle < 0 {
+			return 0, 0, fmt.Errorf("invalid promptIdleTimeout %q", c.PromptIdleTimeout)
+		}
+	}
+	if c.CancelGrace != "" {
+		grace, err = time.ParseDuration(c.CancelGrace)
+		if err != nil || grace <= 0 {
+			return 0, 0, fmt.Errorf("invalid cancelGrace %q", c.CancelGrace)
+		}
+	}
+	return idle, grace, nil
+}
+
 // Validate implements pluginkit.Validator.
 func (c *Config) Validate() error {
 	if len(c.Command) == 0 {
 		return fmt.Errorf("agent/acp-remote requires command")
+	}
+	if _, _, err := c.watchTimeouts(); err != nil {
+		return err
 	}
 	login := c.Login
 	if len(login.Command) == 0 && (login.Input != "" || len(login.StatusCommand) > 0 || login.Timeout != "" || len(login.Env) > 0) {
@@ -426,25 +452,68 @@ func (a *Runtime) RunTurn(ctx context.Context, input agentkit.TurnInput) (turnEr
 	}
 
 	emitter := newUpdateEmitter(a.telemetry, ctx, sessionID, a.id, emit, input.Message)
-	brid.setTurn(turnState{
-		ctx:       ctx,
-		emitter:   emitter,
-		sessionID: sessionID,
-		agentID:   a.id,
-	})
-	defer brid.clearTurn()
-	brid.contextMu.Unlock()
-	initializing = false
-
 	prompt := modelMessageToPrompt(input.Message)
 	if len(prompt) == 0 {
 		return fmt.Errorf("empty user message")
 	}
-
-	type promptResult struct {
-		resp acpPromptResponse
-		err  error
+	defer brid.clearTurn()
+	var result promptResult
+	for attempt := 0; ; attempt++ {
+		watch := &promptWatch{last: time.Now()}
+		brid.setTurn(turnState{ctx: ctx, emitter: emitter, sessionID: sessionID, agentID: a.id, watch: watch, remote: acpSessionID, proc: brid.proc.Load()})
+		if initializing {
+			brid.contextMu.Unlock()
+			initializing = false
+		}
+		var retry bool
+		result, retry = a.runPrompt(ctx, brid, sessionID, acpSessionID, prompt, watch)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !retry {
+			break
+		}
+		watch.mu.Lock()
+		unsafe := watch.unsafe
+		watch.mu.Unlock()
+		if unsafe || attempt != 0 {
+			return fmt.Errorf("ACP prompt stalled: recovery stopped (attempt=%d, concurrent tool or approval=%t)", attempt+1, unsafe)
+		}
+		if err := a.recoverPrompt(ctx, brid, sessionID, acpSessionID); err != nil {
+			slog.Error("acp-remote: recovery failed", "session", acpSessionID, "err", err)
+			return fmt.Errorf("ACP prompt recovery: %w", err)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		slog.Info("acp-remote: continuing stalled session", "session", acpSessionID)
+		prompt = []acp.ContentBlock{acp.TextBlock("The previous response stalled. Check the current task, history and actual state before continuing the same request. Do not repeat completed actions. If an action's outcome is uncertain, verify it or ask before retrying. Respect all previous constraints and approvals.")}
 	}
+	if result.err != nil {
+		return result.err
+	}
+	if err := emitter.finalize(); err != nil {
+		return err
+	}
+	if a.sessionStore != nil && a.sessionEvents != nil {
+		sess, err := a.sessionStore.Get(ctx, sessionID)
+		if err != nil {
+			return err
+		}
+		assistant := emitter.assistantMessage()
+		if assistant.Role != "" {
+			if err := a.sessionEvents.AppendMessage(ctx, sess, a.id, agentkit.EventAssistantMessage, assistant); err != nil {
+				slog.Debug("acp-remote: append assistant message failed", "err", err)
+			}
+		}
+	}
+	if result.resp.stopReason == "cancelled" {
+		return context.Canceled
+	}
+	return nil
+}
+
+func (a *Runtime) runPrompt(ctx context.Context, brid *bridge, sessionID agentkit.SessionID, acpSessionID acp.SessionId, prompt []acp.ContentBlock, watch *promptWatch) (promptResult, bool) {
 	promptCtx, endPrompt := brid.beginPromptContext(ctx)
 	defer endPrompt()
 
@@ -484,47 +553,14 @@ func (a *Runtime) RunTurn(ctx context.Context, input agentkit.TurnInput) (turnEr
 				once.Do(func() { close(stop); steeringErr = <-steeringDone })
 				return steeringErr
 			}
-			defer func() {
-				if err := finishSteering(); turnErr == nil {
-					turnErr = err
-				}
-			}()
 		}
 	}
 
-	select {
-	case <-ctx.Done():
-		_ = brid.cancel(context.Background(), acpSessionID)
-		return ctx.Err()
-	case result := <-done:
-		_ = finishSteering() // Join before finalizing output and persisting the assistant.
-		if ctx.Err() != nil {
-			_ = brid.cancel(context.Background(), acpSessionID)
-			return ctx.Err()
-		}
-		if result.err != nil {
-			return result.err
-		}
-		if err := emitter.finalize(); err != nil {
-			return err
-		}
-		if a.sessionStore != nil && a.sessionEvents != nil {
-			sess, err := a.sessionStore.Get(ctx, sessionID)
-			if err != nil {
-				return err
-			}
-			assistant := emitter.assistantMessage()
-			if assistant.Role != "" {
-				if err := a.sessionEvents.AppendMessage(ctx, sess, a.id, agentkit.EventAssistantMessage, assistant); err != nil {
-					slog.Debug("acp-remote: append assistant message failed", "err", err)
-				}
-			}
-		}
-		if result.resp.stopReason == "cancelled" {
-			return context.Canceled
-		}
-		return nil
+	result, retry := brid.awaitPrompt(ctx, acpSessionID, watch, done)
+	if err := finishSteering(); err != nil && (retry || result.err == nil) {
+		return promptResult{err: err}, false
 	}
+	return result, retry
 }
 
 func (a *Runtime) emitLifecycle(ctx context.Context, emit agentkit.OutboundEmit, typ agentkit.EventType, payload any) error {

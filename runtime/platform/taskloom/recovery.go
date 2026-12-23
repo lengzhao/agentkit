@@ -27,6 +27,7 @@ type workState struct {
 	ReadyAfterStop bool
 	Retries        int
 	Reminded       bool
+	Continuations  int
 	Due, Updated   time.Time
 }
 type journalPage struct {
@@ -109,6 +110,7 @@ func (p *Platform) routeChange(x change) {
 			w.Due = time.Time{}
 			if status == "queued" {
 				w.Reminded = false
+				w.Continuations = 0
 			}
 		}
 		// Collapse outstanding updates; the recipient re-reads the whole task.
@@ -122,8 +124,8 @@ func (p *Platform) routeChange(x change) {
 	}
 }
 
-// A successful turn gets at most one close-out request, never a progress
-// loop. Transport errors have a separate finite budget. Recheck ForMe before
+// After the close-out request, allow two delayed attempts for work still
+// assigned to us. Transport failures have a separate budget. Recheck ForMe before
 // any delivery so submissions, waits and reassignments win races.
 func (p *Platform) recoverEnds(ctx context.Context) error {
 	p.endMu.Lock()
@@ -183,6 +185,9 @@ func (p *Platform) recoverEnds(ctx context.Context) error {
 			w.Retries = 0
 			w.Status = "checking"
 			w.Due = now.Add(p.poll)
+			if w.Reminded && w.Continuations < 2 && p.cfg.ContinueAfterSeconds > 0 {
+				w.Due = now.Add(time.Duration(p.cfg.ContinueAfterSeconds) * time.Second * time.Duration(w.Continuations+1))
+			}
 		}
 	}
 	var ids []string
@@ -207,6 +212,7 @@ func (p *Platform) recoverEnds(ctx context.Context) error {
 				w.Status = "retry"
 				w.Retries = 0
 				w.Reminded = false
+				w.Continuations = 0
 				w.Due = now
 				ids = append(ids, id)
 				slog.Info("taskloom operator requested recovery", "task", id)
@@ -248,12 +254,18 @@ func (p *Platform) recoverEnds(ctx context.Context) error {
 		w.Waiting = false
 		text := "上次执行异常。先检查原会话、外部操作、文件及 PR，确认没有重复执行风险后再恢复。"
 		if w.Status == "checking" {
-			if w.Reminded || p.cfg.ContinueAfterSeconds < 0 {
+			if w.Continuations >= 2 || p.cfg.ContinueAfterSeconds < 0 {
 				w.Status = "unfinished"
 				continue
 			}
-			w.Reminded = true
-			text = "收尾提醒：上一轮没有交代结果。请核对已有工作，不要重复执行。完成用 submit_result，等待用 wait，需要回答用 ask。"
+			if w.Reminded {
+				w.Continuations++
+				text = "任务仍需你处理，请核对上轮操作和子代理状态，确认安全后继续实际工作，避免重复执行。"
+			} else {
+				w.Reminded = true
+				text = "收尾提醒：请核对已有工作，避免重复执行，有可推进的工作就继续。"
+			}
+			text += "完成用 submit_result，等待依赖用 wait，需要回答用 ask。"
 		}
 		w.Status = "queued"
 		if !p.queuedFor(id) {
