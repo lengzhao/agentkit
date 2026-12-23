@@ -183,7 +183,9 @@ func (proc *subprocess) trackSession(sessionID agentkit.SessionID, acpSessionID 
 
 func terminateAndWaitSubprocess(proc *subprocess, cancel context.CancelFunc) {
 	if cancel != nil {
-		cancel()
+		// The SDK sends session/cancel when Prompt loses its context. Reap
+		// the detached process first so teardown cannot send a second cancel.
+		defer cancel()
 	}
 	if proc == nil {
 		return
