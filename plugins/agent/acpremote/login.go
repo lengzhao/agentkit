@@ -419,7 +419,7 @@ func (a *Runtime) loginVerified(ctx context.Context) (configured, ok bool, err e
 	}
 	ctx, cancel := context.WithTimeout(ctx, loginStatusWait)
 	defer cancel()
-	cmd, err := buildACPCmd(ctx, ctx, a.sandbox, cwd, a.cfg.Login.StatusCommand, a.loginEnv())
+	cmd, err := buildACPCmd(ctx, ctx, a.sandbox, cwd, a.cfg.Login.StatusCommand, a.loginEnv(), a.cfg.ExcludeEnv...)
 	if err != nil {
 		return true, false, err
 	}
@@ -486,7 +486,7 @@ func (c loginCommand) CommandExec(ctx context.Context, args string) (string, err
 	if err != nil {
 		return "", err
 	}
-	cmd, err := buildACPCmd(ctx, a.processCtx, a.sandbox, cwd, a.cfg.Login.Command, a.loginEnv())
+	cmd, err := buildACPCmd(ctx, a.processCtx, a.sandbox, cwd, a.cfg.Login.Command, a.loginEnv(), a.cfg.ExcludeEnv...)
 	if err != nil {
 		return "", err
 	}

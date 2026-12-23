@@ -150,3 +150,44 @@ func TestACPGlobalConfigCanReplaceStaleDefault(t *testing.T) {
 		t.Fatalf("cannot repair stale default: %s, %v", out, err)
 	}
 }
+
+func TestDeclaredModelAndEffort(t *testing.T) {
+	seed, cmd := configTestRuntime(t, "claude", "supported")
+	if _, err := cmd.CommandExec(context.Background(), "model -g sonnet"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := seed.cfg
+	cfg.Model, cfg.Effort = "opus", "high"
+	for _, invalid := range []bool{false, true} {
+		if invalid {
+			cfg.Model = "not-available"
+		}
+		ag, err := New(cfg, Deps{Workspace: seed.workspace, FS: seed.fs, Telemetry: seed.telemetry, SessionRestore: acpclient.NewRestorer(acpclient.StrategyResume)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := ag.(*Runtime)
+		t.Cleanup(func() {
+			for _, h := range a.ShutdownHooks() {
+				h()
+			}
+		})
+		ctx := agenttest.TurnContext("declared", "claude")
+		check := a.Commands()[0]
+		if invalid {
+			if _, err := check.CommandExec(ctx, "model"); err == nil {
+				t.Fatal("silent fallback")
+			}
+			continue
+		}
+		for i := 0; i < 2; i++ {
+			for name, value := range map[string]string{"model": "opus", "effort": "high"} {
+				out, err := check.CommandExec(ctx, name)
+				if err != nil || !strings.Contains(out, "current: "+value) {
+					t.Fatalf("pass %d %s %v", i, out, err)
+				}
+			}
+			releaseSessionBridge(t, a, "declared")
+		}
+	}
+}

@@ -302,6 +302,9 @@ func (b *bridge) ensureSession(ctx context.Context, sessionID agentkit.SessionID
 			return "", wrapped
 		}
 		if restored {
+			if err := b.applySessionConfig(ctx, proc, bind.ACPSessionID, nil); err != nil {
+				return "", err
+			}
 			proc.trackSession(sessionID, bind.ACPSessionID)
 			return bind.ACPSessionID, nil
 		}
@@ -321,7 +324,7 @@ func (b *bridge) ensureSession(ctx context.Context, sessionID agentkit.SessionID
 		return "", wrapped
 	}
 	proc.updateConfig(resp.ConfigOptions)
-	if _, err := applyGlobalConfig(ctx, proc, resp.SessionId, resp.ConfigOptions, defaults); err != nil {
+	if err := b.applySessionConfig(ctx, proc, resp.SessionId, defaults); err != nil {
 		return "", err
 	}
 	proc.trackSession(sessionID, resp.SessionId)

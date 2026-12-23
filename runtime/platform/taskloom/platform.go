@@ -151,7 +151,23 @@ func New(cfg Config) (agentkit.Platform, error) {
 	if auth == "" {
 		return nil, fmt.Errorf("platform/taskloom: environment variable %s is empty", cfg.AuthorizationEnv)
 	}
-	return newPlatform(cfg, newClient(cfg.BaseURL, auth, time.Duration(cfg.RequestTimeoutSeconds)*time.Second)), nil
+	return platformWithAuth(cfg, auth), nil
+}
+
+// NewWithAuthorization accepts a host-managed header without changing process environment.
+func NewWithAuthorization(cfg Config, authorization string) (agentkit.Platform, error) {
+	cfg.SetDefaults()
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(authorization) == "" {
+		return nil, errors.New("platform/taskloom: empty authorization")
+	}
+	return platformWithAuth(cfg, authorization), nil
+}
+
+func platformWithAuth(cfg Config, auth string) *Platform {
+	return newPlatform(cfg, newClient(cfg.BaseURL, auth, time.Duration(cfg.RequestTimeoutSeconds)*time.Second))
 }
 
 func newPlatform(cfg Config, api *client) *Platform {

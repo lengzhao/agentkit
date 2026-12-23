@@ -6,25 +6,30 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"slices"
+	"strings"
 
 	acp "github.com/coder/acp-go-sdk"
 	capsandbox "github.com/lengzhao/agentkit/cap/sandbox"
 	"github.com/lengzhao/agentkit/runtime/rctx"
 )
 
-func commandEnv(extra map[string]string) []string {
+func commandEnv(extra map[string]string, excluded []string) []string {
 	env := os.Environ()
 	for k, v := range extra {
 		env = append(env, k+"="+v)
 	}
-	return env
+	return slices.DeleteFunc(env, func(entry string) bool {
+		name, _, _ := strings.Cut(entry, "=")
+		return slices.ContainsFunc(excluded, func(key string) bool { return strings.EqualFold(key, name) })
+	})
 }
 
 // buildACPCmd wraps argv with the tenant sandbox view (the tenant identity
 // comes from ctx; a disabled sandbox passes argv through) and applies the
 // shared directory, process group and environment. ACP subprocesses and login
 // commands both use it, so a login writes credentials where the agent reads them.
-func buildACPCmd(ctx, processCtx context.Context, sb capsandbox.Service, cwd string, argv []string, env map[string]string) (*exec.Cmd, error) {
+func buildACPCmd(ctx, processCtx context.Context, sb capsandbox.Service, cwd string, argv []string, env map[string]string, excluded ...string) (*exec.Cmd, error) {
 	argv, err := sb.WrapArgv(ctx, cwd, argv)
 	if err != nil {
 		return nil, fmt.Errorf("acp sandbox wrap: %w", err)
@@ -33,7 +38,7 @@ func buildACPCmd(ctx, processCtx context.Context, sb capsandbox.Service, cwd str
 	cmd.Dir = cwd
 	configureCmdProcessGroup(cmd)
 	configureCmdGroupCancel(cmd)
-	cmd.Env = commandEnv(env)
+	cmd.Env = commandEnv(env, excluded)
 	return cmd, nil
 }
 
@@ -243,7 +248,7 @@ func (b *bridge) connectSubprocess(ctx context.Context, st *connLocalState) (*su
 	if processCtx == nil {
 		processCtx = ctx
 	}
-	cmd, err := buildACPCmd(ctx, processCtx, b.sandbox, cwd, b.cfg.Command, b.cfg.Env)
+	cmd, err := buildACPCmd(ctx, processCtx, b.sandbox, cwd, b.cfg.Command, b.cfg.Env, b.cfg.ExcludeEnv...)
 	if err != nil {
 		return nil, err
 	}

@@ -330,3 +330,44 @@ func (c acpCommand) showGlobalConfig(defaults globalConfigOptions, args acpComma
 	fmt.Fprintf(&out, "\n/%s\n", c.Name())
 	return out.String()
 }
+
+// applySessionConfig overlays the deployment's choices without modifying
+// persisted slash-command defaults. On restore only explicit choices apply.
+func (b *bridge) applySessionConfig(ctx context.Context, proc *subprocess, remote acp.SessionId, defaults globalConfigOptions) error {
+	if len(defaults) == 0 && b.cfg.Model == "" && b.cfg.Effort == "" {
+		return nil
+	}
+	options, _ := proc.configSnapshot()
+	if defaults == nil {
+		defaults = globalConfigOptions{}
+	}
+	for _, setting := range []struct{ target, category, value string }{
+		{"model", "model", b.cfg.Model}, {"effort", "thought_level", b.cfg.Effort},
+	} {
+		if setting.value == "" {
+			continue
+		}
+		for key, saved := range defaults {
+			if subcommandConfigOption([]acp.SessionConfigOption{saved}, setting.target) != nil {
+				delete(defaults, key)
+			}
+		}
+		cat := acp.SessionConfigOptionCategory(setting.category)
+		defaults[setting.target] = acp.SessionConfigOption{Select: &acp.SessionConfigOptionSelect{
+			Category: &cat, Id: acp.SessionConfigId(setting.target), CurrentValue: acp.SessionConfigValueId(setting.value),
+		}}
+	}
+	actual, err := applyGlobalConfig(ctx, proc, remote, options, defaults)
+	if err != nil {
+		return err
+	}
+	for target, want := range map[string]string{"model": b.cfg.Model, "effort": b.cfg.Effort} {
+		if want != "" {
+			choice := subcommandConfigOption(actual, target)
+			if choice == nil || string(choice.CurrentValue) != want {
+				return fmt.Errorf("ACP adapter did not confirm %s %q", target, want)
+			}
+		}
+	}
+	return nil
+}

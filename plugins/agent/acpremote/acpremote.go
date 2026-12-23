@@ -25,11 +25,16 @@ import (
 type Config struct {
 	// ID is the agent id referenced by loop.defaultAgent.
 	ID agentkit.AgentID `json:"id"`
+	// Model and Effort require matching ACP config options on new and restored sessions.
+	Model  string `json:"model,omitempty"`
+	Effort string `json:"effort,omitempty"`
 	// Command is the subprocess to spawn, e.g. ["agent", "acp"] (Cursor CLI) or
 	// ["npx", "-y", "@zed-industries/claude-code-acp@latest"].
 	Command []string `json:"command"`
 	// Env adds environment variables for the subprocess.
 	Env map[string]string `json:"env,omitempty"`
+	// ExcludeEnv removes named variables from ACP and login subprocesses, including explicit overrides.
+	ExcludeEnv []string `json:"excludeEnv,omitempty"`
 	// Cwd is the working directory for the ACP subprocess (cmd.Dir) and session/new.
 	// Empty uses workspace work/ (same default as tool/shell-bash). Any value the
 	// workspace resolves is accepted — absolute paths and ~/ pass through
