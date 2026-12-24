@@ -588,3 +588,26 @@ func TestTaskLocalNumbersAcrossHandoff(t *testing.T) {
 		}
 	}
 }
+
+func TestAuthenticatedProfileMetadata(t *testing.T) {
+	f := newFake()
+	f.role = "initial"
+	p := newTestPlatform(t, f)
+	p.cfg.ACPInitialization = true
+	p.cfg.ProfileMetadataKey = "local.profile"
+	now := time.Now()
+	p.now = func() time.Time { return now }
+	if err := p.start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.set(func() { f.role = "updated" })
+	for i, want := range []string{"initial", "updated"} {
+		p.routeChange(change{TaskID: []string{"A", "B"}[i], Action: "ready", Sequence: int64(i + 1)})
+		ev, text := next(t, p, 0)
+		profile, ok := ev.Envelope.Metadata["local.profile"].(map[string]any)
+		if !ok || profile["prompt"] != want || profile["tenant"] != "t" || profile["subject"] != "bot" || strings.Contains(text, want) {
+			t.Fatal("bad profile delivery", i)
+		}
+		now = now.Add(time.Minute)
+	}
+}

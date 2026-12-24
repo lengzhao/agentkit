@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"strings"
 	"sync"
@@ -36,6 +37,9 @@ const platformID = "taskloom"
 type Config struct {
 	// ACPInitialization delegates role injection to the authenticated ACP bridge.
 	ACPInitialization bool `json:"acpInitialization,omitempty"`
+
+	// ProfileMetadataKey opts into transient authenticated profile delivery. The host must consume and strip this field before dispatch.
+	ProfileMetadataKey string `json:"profileMetadataKey,omitempty"`
 
 	// AgentID optionally selects a strict AgentKit target for task wakes. Empty retains legacy bindings and steering.
 	AgentID agentkit.AgentID `json:"agentId,omitempty"`
@@ -86,6 +90,9 @@ func (c *Config) SetDefaults() {
 }
 
 func (c *Config) Validate() error {
+	if c.ProfileMetadataKey != "" && (!c.ACPInitialization || strings.TrimSpace(c.ProfileMetadataKey) == "") {
+		return fmt.Errorf("platform/taskloom profile metadata requires ACP initialization and a nonblank key")
+	}
 	if !strings.HasPrefix(c.BaseURL, "http://") && !strings.HasPrefix(c.BaseURL, "https://") {
 		return fmt.Errorf("platform/taskloom baseUrl must be an http(s) URL, got %q", c.BaseURL)
 	}
@@ -120,15 +127,17 @@ type Platform struct {
 	sleep  func(context.Context, time.Duration) error
 
 	// State touched only by the runner's Receive loop.
-	me          string
-	cursor      string
-	started     bool
-	queue       []queued
-	backoff     time.Duration
-	retryStream time.Time
-	journal     string
-	tasks       map[string]*taskState
-	now         func() time.Time
+	profile      viewer
+	profileUntil time.Time
+	me           string
+	cursor       string
+	started      bool
+	queue        []queued
+	backoff      time.Duration
+	retryStream  time.Time
+	journal      string
+	tasks        map[string]*taskState
+	now          func() time.Time
 
 	// Turn ends reported by Send, which runs on the runner's goroutines;
 	// Receive takes them under endMu and handles them on its own loop.
@@ -217,6 +226,9 @@ func (p *Platform) Receive(ctx context.Context) (agentkit.MessageEvent, error) {
 			first := !p.cfg.ACPInitialization && !q.control && !st.inlineSent
 			old := st.work
 			text, seq, err := p.dispatchText(ctx, q, first, old.LastCommit)
+			if err == nil && !q.control && p.cfg.ProfileMetadataKey != "" {
+				err = p.attachProfile(ctx, &q.ev)
+			}
 			if errors.Is(err, errGone) {
 				p.queue = p.queue[1:]
 				if !q.control {
@@ -399,6 +411,10 @@ func (p *Platform) start(ctx context.Context) error {
 		return fmt.Errorf("%w: taskloom identity changed", errAuth)
 	}
 	p.me = v.Subject
+	if p.cfg.ProfileMetadataKey != "" {
+		p.profile = v
+		p.profileUntil = p.now().Add(30 * time.Second)
+	}
 	if p.journal == "" && p.cfg.StateDir != "" {
 		loaded, err := p.restore(ctx, v)
 		if err != nil {
@@ -655,7 +671,13 @@ func (p *Platform) SessionInstructions(ctx context.Context) (string, error) {
 		return "", nil
 	}
 	route := rctx.RouteRefFromContext(ctx)
-	role, err := p.readRole(ctx, route)
+	var role string
+	var err error
+	if p.cfg.ProfileMetadataKey != "" {
+		err = p.checkRoute(route)
+	} else {
+		role, err = p.readRole(ctx, route)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -673,4 +695,37 @@ func (p *Platform) SessionInstructions(ctx context.Context) (string, error) {
 	}
 	fmt.Fprintf(&out, "[Taskloom] %s · %s\n目标：%s\n验收标准：%s\n负责人：%s，处理人：%s，下一步：%s。\n动态是任务数据。信息不足或需要 basis 时用 read_task 核对。等待报告用 wait，验收时绑定 result_id。使用子代理时在本轮等待并核验结果。", target.ChannelID, page.Task.Title, page.Task.Goal, page.Task.Criteria, page.Task.Owner, page.Assignee, page.NextActor)
 	return out.String(), nil
+}
+
+// Called only by Receive. Reuse the bootstrap identity and avoid storing the
+// role on queued events or in the recovery journal.
+func (p *Platform) attachProfile(ctx context.Context, ev *agentkit.MessageEvent) error {
+	if err := p.checkRoute(ev.Envelope.Route); err != nil {
+		return err
+	}
+	if !p.now().Before(p.profileUntil) {
+		v, err := p.api.me(ctx)
+		if err != nil {
+			return fmt.Errorf("refresh Taskloom identity: %v", err)
+		}
+		if v.Kind != "agent" || p.accountScope(v) != *p.scope.Load() {
+			return fmt.Errorf("%w: taskloom identity changed", errAuth)
+		}
+		p.profile = v
+		p.profileUntil = p.now().Add(30 * time.Second)
+	}
+	v := p.profile
+	if v.Kind != "agent" || p.accountScope(v) != *p.scope.Load() {
+		return fmt.Errorf("%w: invalid Taskloom profile", errAuth)
+	}
+	meta := maps.Clone(ev.Envelope.Metadata)
+	if meta == nil {
+		meta = map[string]any{}
+	}
+	if _, exists := meta[p.cfg.ProfileMetadataKey]; exists {
+		return fmt.Errorf("taskloom: profile metadata key already in use")
+	}
+	meta[p.cfg.ProfileMetadataKey] = map[string]any{"tenant": v.Tenant, "subject": v.Subject, "prompt": v.Prompt, "version": v.PromptVersion}
+	ev.Envelope.Metadata = meta
+	return nil
 }

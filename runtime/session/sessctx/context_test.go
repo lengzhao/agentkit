@@ -327,3 +327,57 @@ func TestPrepareWithoutWorkspaceDefersSnapshotToExecutionOwner(t *testing.T) {
 		t.Fatalf("execution owner failed to resolve cwd: %s, %v", workspace.WorkingDirectory(ready), err)
 	}
 }
+
+type fixedWorkspace struct {
+	workspace.Service
+	dir string
+	err error
+}
+
+func (w fixedWorkspace) DefaultWorkingDirectory(context.Context) (string, error) { return w.dir, w.err }
+
+func TestFixedSessionWorkspace(t *testing.T) {
+	mem, _ := sessstore.NewMemory(sessstore.MemoryConfig{ID: "session"})
+	store := sessstore.NewStaticStore(mem)
+	base := rctx.WithContextMetadata(rctx.WithConversation(t.Context(), "session"), map[string]any{"workspaceMode": "fixed", "cwd": "/ignored"})
+	if _, err := sessctx.Prepare(base, store, nil); err == nil {
+		t.Fatal("missing resolver accepted")
+	}
+	if err := store.SetCwdBind(base, "session", t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	ws := fixedWorkspace{Service: rtworkspace.Static(t.TempDir()), dir: t.TempDir()}
+	predicted, err := sessctx.Resolve(base, store, ws)
+	if err != nil || predicted.Cwd != ws.dir {
+		t.Fatalf("resolve: %+v %v", predicted, err)
+	}
+	ctx, err := sessctx.Prepare(base, store, ws)
+	if err != nil || workspace.WorkingDirectory(ctx) != ws.dir {
+		t.Fatalf("cwd %q err %v", workspace.WorkingDirectory(ctx), err)
+	}
+	first, _ := rctx.SessionContextFromContext(ctx)
+	if predicted != first {
+		t.Fatalf("resolve %+v prepare %+v", predicted, first)
+	}
+	resumed, err := sessctx.Prepare(base, store, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, _ := rctx.SessionContextFromContext(resumed)
+	if first.Epoch == "" || next.Epoch != first.Epoch || next.Cwd != first.Cwd {
+		t.Fatalf("lost workspace on resume: %+v -> %+v", first, next)
+	}
+	ws.dir = t.TempDir()
+	changed, err := sessctx.Prepare(base, store, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, _ := rctx.SessionContextFromContext(changed)
+	if fresh.Epoch == first.Epoch || fresh.Cwd != ws.dir {
+		t.Fatal("reused stale workspace")
+	}
+	ws.err = context.Canceled
+	if _, err = sessctx.Prepare(base, store, ws); err == nil {
+		t.Fatal("fell back after workspace failure")
+	}
+}
