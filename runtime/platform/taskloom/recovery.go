@@ -21,7 +21,8 @@ import (
 // One record per task, scoped by API, installation, tenant and authenticated
 // subject. No credentials, prompts or tool output are written to the journal.
 type workState struct {
-	Sequence int64
+	Sequence   int64
+	LastCommit int64 `json:",omitempty"`
 	// Do not redeliver the same reminder after a second crash. Old journals
 	// predate this field and may contain a reminder that was silently skipped.
 	InterruptedAt int64 `json:",omitempty"`
@@ -62,6 +63,10 @@ func (p *Platform) routeChange(x change) {
 	st.work.Sequence = x.Sequence
 	st.work.Updated = p.now()
 	w := &st.work
+	// A handler opening an execution is progress, not a new instruction.
+	if x.Action == "update" && x.Reason == "execution.open" {
+		return
+	}
 	if x.Action == "ready" || x.Action == "stop" {
 		w.Waiting = false
 	} else if x.Action == "update" && x.Reason == "task.wait" {
@@ -106,7 +111,7 @@ func (p *Platform) routeChange(x change) {
 		if x.Action == "update" && st.work.Status != "running" {
 			return
 		}
-		text := fmt.Sprintf("[Taskloom] 任务 %s 有新动态（%s）。先 read_task(task_id=%q) 核对当前事实和已有操作。完成用 submit_result，等待用 wait，需要回答用 ask。", id, x.Reason, id)
+		text := fmt.Sprintf("[Taskloom] 任务 %s，事件 %s，事件序号 %d。", id, x.Reason, x.Sequence)
 		ev := p.event(id, text)
 		ev = rtingress.WithEventDelivery(ev, ingress.EventDelivery{Type: "task." + x.Action, ID: fmt.Sprint(x.Sequence), ExplicitAgent: p.cfg.AgentID != ""})
 		if x.Action == "ready" {
@@ -126,10 +131,11 @@ func (p *Platform) routeChange(x change) {
 		for j, q := range p.queue {
 			if q.task == id && !q.control {
 				p.queue[j].ev = ev
+				p.queue[j].delta = true
 				return
 			}
 		}
-		p.queue = append(p.queue, queued{task: id, ev: ev, control: x.Action == "update"})
+		p.queue = append(p.queue, queued{task: id, ev: ev, delta: true, control: x.Action == "update"})
 	}
 }
 
@@ -290,7 +296,7 @@ func (p *Platform) recoverEnds(ctx context.Context) error {
 			continue
 		}
 		w.Waiting = false
-		text := "上次执行异常。核对已有操作及结果，避免重复执行。若任务仍需你行动，请在本轮继续处理，待回答用 answer_question，待验收先核实交付再用 review_result。"
+		text := "上次执行异常，核对执行结果后再继续，避免重复操作。"
 		if w.Status == "checking" {
 			if w.Continuations >= 2 || p.cfg.ContinueAfterSeconds < 0 {
 				w.Status = "unfinished"

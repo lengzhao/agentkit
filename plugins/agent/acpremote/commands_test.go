@@ -3,6 +3,8 @@ package acpremote
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"github.com/lengzhao/agentkit/runtime/rctx"
 	"os"
 	"path/filepath"
 	"strings"
@@ -520,5 +522,61 @@ func TestACPConfigNavigationHasNoHelpCommand(t *testing.T) {
 	}
 	if a.bridgeCount() != 0 {
 		t.Fatal("navigation or invalid command connected to remote")
+	}
+}
+
+type taskInitProbe struct {
+	turnMCPProbe
+	calls int
+}
+
+func (p *taskInitProbe) SessionInstructions(ctx context.Context) (string, error) {
+	p.calls++
+	if p.calls == 1 {
+		return "", errors.New("role unavailable")
+	}
+	return "test-role", nil
+}
+func TestTaskloomFirstBusinessPrompt(t *testing.T) {
+	a, cmd := configTestRuntime(t, "claude", "replay")
+	marker := filepath.Join(t.TempDir(), "prompts.jsonl")
+	a.cfg.Env["AGENTKIT_CONFIG_PROMPTS"] = marker
+	probe := &taskInitProbe{}
+	orig := a.pool.newBridgeFn
+	a.pool.newBridgeFn = func() *bridge { b := orig(); b.sessionMCP = probe; return b }
+	mem, err := sessstore.NewMemory(sessstore.MemoryConfig{ID: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.sessionEvents = mustEvents(t)
+	a.sessionStore = &steeringTestStore{sess: mem}
+	if err := a.sessionEvents.AppendMessage(t.Context(), mem, a.id, agentkit.EventAssistantMessage, agentkit.ModelMessage{Role: "assistant", Content: []agentkit.ContentPart{{Type: "text", Text: "previous assistant"}}}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := rctx.WithRoute(agenttest.TurnContext("task", "claude"), agentkit.RouteRef{Platform: "taskloom"})
+	if _, err := cmd.CommandExec(ctx, "model opus"); err != nil {
+		t.Fatal(err)
+	}
+	run := func() error {
+		return a.RunTurn(ctx, agentkit.TurnInput{Message: agentkit.ModelMessage{Role: "user", Content: []agentkit.ContentPart{{Type: "text", Text: "current event"}}}, Emit: func(context.Context, agentkit.OutboundEvent) error { return nil }})
+	}
+	if err := run(); err == nil || !strings.Contains(err.Error(), "role unavailable") {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if i == 2 {
+			requireBridge(t, a, "task").releaseSubprocess()
+		}
+		if err := run(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 3 || probe.calls != 2 || strings.Count(string(raw), "test-role") != 1 || !strings.Contains(lines[0], "test-role") || strings.Contains(string(raw), "previous assistant") || strings.Count(string(raw), "current event") != 3 {
+		t.Fatal(string(raw), probe.calls)
 	}
 }

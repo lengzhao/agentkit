@@ -68,3 +68,9 @@ func SessionMCPBindingFromContext(ctx context.Context) string {
 	id, _ := ctx.Value(sessionMCPBindingKey{}).(string)
 	return id
 }
+
+// SessionInitializer optionally supplies instructions for the first business
+// prompt of a new ACP session. Resolve the authenticated route from ctx.
+type SessionInitializer interface {
+	SessionInstructions(ctx context.Context) (string, error)
+}

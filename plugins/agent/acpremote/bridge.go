@@ -85,6 +85,7 @@ type subprocess struct {
 	done              chan struct{}                 // closed after cmd.Wait returns
 	session           atomic.Pointer[remoteSession] // one immutable binding per subprocess
 	config            sessionConfigState            // each bridge owns one harness/ACP session
+	pendingInit       *acpSessionBind               // guarded by bridge.sessionMu
 	pendingReplay     bool                          // guarded by bridge.sessionMu; deferred until a turn
 }
 
@@ -318,6 +319,9 @@ func (b *bridge) openSession(ctx context.Context, sessionID agentkit.SessionID, 
 			if err := b.applySessionConfig(ctx, proc, bind.ACPSessionID, nil); err != nil {
 				return "", err
 			}
+			if bind.InitPending {
+				proc.pendingInit = &bind
+			}
 			proc.trackSession(sessionID, bind.ACPSessionID)
 			return bind.ACPSessionID, nil
 		}
@@ -344,16 +348,23 @@ func (b *bridge) openSession(ctx context.Context, sessionID agentkit.SessionID, 
 		return "", err
 	}
 	proc.trackSession(sessionID, resp.SessionId)
-	if err := saveACPSessionBind(ctx, b.fs, bindPath, acpSessionBind{
+	_, canInit := b.sessionMCP.(capacp.SessionInitializer)
+	taskSession := rctx.RouteRefFromContext(ctx).Platform == "taskloom"
+	bind := acpSessionBind{
+		InitPending:  taskSession && canInit,
 		AgentID:      agentID,
 		ACPSessionID: resp.SessionId,
 		Cwd:          cwd,
 		ContextEpoch: execution.Epoch,
 		ProcessScope: proc.scope,
-	}); err != nil {
+	}
+	if bind.InitPending {
+		proc.pendingInit = &bind
+	}
+	if err := saveACPSessionBind(ctx, b.fs, bindPath, bind); err != nil {
 		slog.Debug("acp-remote: save session bind failed", "err", err)
 	}
-	if sessionStore != nil {
+	if sessionStore != nil && !taskSession {
 		if replay {
 			if err := b.replaySessionHistory(ctx, sessionStore, sessionID, resp.SessionId); err != nil {
 				return "", err
@@ -500,3 +511,46 @@ type discard struct{}
 func (discard) Write(p []byte) (int, error) { return len(p), nil }
 
 var _ io.Writer = discard{}
+
+// Claim the first business prompt even when session/new ran in a config
+// command. A failed lookup leaves the bind pending. Never replay a whole
+// task timeline as an independent model turn.
+func (b *bridge) initialInstructions(ctx context.Context, local agentkit.SessionID, remote acp.SessionId) (string, error) {
+	if err := b.sessionMu.Lock(ctx); err != nil {
+		return "", err
+	}
+	defer b.sessionMu.Unlock()
+	proc := b.proc.Load()
+	if proc == nil || proc.pendingInit == nil {
+		return "", nil
+	}
+	bind := *proc.pendingInit
+	if bind.ACPSessionID != remote || rctx.RouteRefFromContext(ctx).Platform != "taskloom" {
+		return "", fmt.Errorf("ACP initialization route changed")
+	}
+	provider, ok := b.sessionMCP.(capacp.SessionInitializer)
+	if !ok {
+		return "", fmt.Errorf("missing Taskloom session initializer")
+	}
+	text, err := provider.SessionInstructions(ctx)
+	if err != nil {
+		return "", err
+	}
+	dir, err := b.bindDir(ctx)
+	if err != nil {
+		return "", err
+	}
+	path, err := acpSessionBindPath(dir, local, bind.AgentID)
+	if err != nil {
+		return "", err
+	}
+	if err = ctx.Err(); err != nil {
+		return "", err
+	}
+	bind.InitPending = false
+	if err = saveACPSessionBind(ctx, b.fs, path, bind); err != nil {
+		return "", err
+	}
+	proc.pendingInit = nil
+	return text, nil
+}

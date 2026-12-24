@@ -456,6 +456,13 @@ func (a *Runtime) RunTurn(ctx context.Context, input agentkit.TurnInput) (turnEr
 	if len(prompt) == 0 {
 		return fmt.Errorf("empty user message")
 	}
+	instructions, err := brid.initialInstructions(ctx, sessionID, acpSessionID)
+	if err != nil {
+		return err
+	}
+	if instructions != "" {
+		prompt = append([]acp.ContentBlock{acp.TextBlock(instructions + "\n\n")}, prompt...)
+	}
 	defer brid.clearTurn()
 	var result promptResult
 	for attempt := 0; ; attempt++ {

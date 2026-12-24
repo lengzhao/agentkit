@@ -177,8 +177,8 @@ func TestWakesOncePerTaskAndIgnoresOwnCommits(t *testing.T) {
 	p := newTestPlatform(t, f)
 
 	_, text := next(t, p, 1)
-	if !strings.Contains(text, "任务 A") || strings.Contains(text, "please do A") {
-		t.Fatalf("first wake should point at the task without replaying history: %q", text)
+	if !strings.Contains(text, "任务 A") || !strings.Contains(text, "please do A") {
+		t.Fatalf("first wake should include latest message: %q", text)
 	}
 	if _, text := next(t, p, 1); text != "" {
 		t.Fatalf("blocked task must not wake: %q", text)
@@ -212,7 +212,7 @@ func TestCommitsWhileNotWaitingAreReportedWhenItReturns(t *testing.T) {
 	f.set(func() { f.inbox = []pending{{TaskID: "A", NextActor: "assignee", ForMe: true}} })
 	f.commit("A", "alice", "answer", "markdown")
 	_, text := next(t, p, 2)
-	if !strings.Contains(text, "thinking") || !strings.Contains(text, "markdown") || strings.Contains(text, "which format") {
+	if strings.Contains(text, "thinking") || !strings.Contains(text, "markdown") || strings.Contains(text, "which format") {
 		t.Fatalf("answer wake: %q", text)
 	}
 }
@@ -360,9 +360,7 @@ func TestExpiredCursorResynchronizes(t *testing.T) {
 	}
 }
 
-// A long timeline is read newest page first: the first wake reads one page
-// only, and a later wake pages back with ?before= exactly to what it saw.
-func TestLongTimelinePagesBackToLastSeen(t *testing.T) {
+func TestLongTimelineLatestOnly(t *testing.T) {
 	f := newFake()
 	for i := 0; i < 250; i++ {
 		f.commit("A", "alice", "comment", "old "+strconv.Itoa(i))
@@ -381,14 +379,11 @@ func TestLongTimelinePagesBackToLastSeen(t *testing.T) {
 	}
 	f.set(func() { f.reads = nil })
 	_, text := next(t, p, 1)
-	if strings.Count(text, "new ") != 150 || strings.Contains(text, "old ") {
-		t.Fatalf("catch-up should carry exactly the 150 new commits")
+	if strings.Count(text, "new ") != 1 || !strings.Contains(text, "new 149") || strings.Contains(text, "old ") || strings.Contains(text, "read_task") {
+		t.Fatal(text)
 	}
-	if strings.Index(text, "new 0") > strings.Index(text, "new 149") {
-		t.Fatal("commits out of order")
-	}
-	if len(f.reads) != 2 || !strings.Contains(f.reads[1], "before=") {
-		t.Fatalf("expected one page back: %v", f.reads)
+	if len(f.reads) != 1 || strings.Contains(f.reads[0], "before=") {
+		t.Fatal(f.reads)
 	}
 }
 
@@ -499,7 +494,7 @@ func TestRoleOnDispatchAndRecovery(t *testing.T) {
 	p.routeChange(change{TaskID: "A", Action: "ready", Sequence: 2})
 	f.set(func() { f.role = "architect"; f.down = true })
 	p.sleep = func(context.Context, time.Duration) error { return context.Canceled }
-	if _, err := p.Receive(t.Context()); err != context.Canceled || p.state("A").roleSent || len(p.queue) != 1 {
+	if _, err := p.Receive(t.Context()); err != context.Canceled || p.state("A").inlineSent || len(p.queue) != 1 {
 		t.Fatal("failed read consumed wake", err)
 	}
 	f.set(func() { f.down = false })
@@ -534,5 +529,62 @@ func TestVisibleProjectEventsDoNotCreateWork(t *testing.T) {
 	}
 	if len(p.tasks) != 0 || len(p.queue) != 0 {
 		t.Fatal("unrelated change created work")
+	}
+}
+
+func TestACPInstructionsAndDeltaIsolation(t *testing.T) {
+	f := newFake()
+	f.role = "architect"
+	p := newTestPlatform(t, f)
+	p.cfg.ACPInitialization = true
+	if err := p.start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.commit("A", "rock", "comment", "first direction")
+	f.commit("A", "rock", "comment", "second direction")
+	p.routeChange(change{TaskID: "A", Sequence: 1, Action: "ready", Reason: "commit.append"})
+	p.routeChange(change{TaskID: "A", Sequence: 2, Action: "ready", Reason: "commit.append"})
+	ev, msg := next(t, p, 0)
+	if strings.Contains(msg, "architect") || strings.Count(msg, "direction") != 1 || !strings.Contains(msg, "second direction") {
+		t.Fatal(msg)
+	}
+	init, err := p.SessionInstructions(rctx.ApplyEnvelopeToContext(t.Context(), ev.Envelope))
+	if err != nil || !strings.Contains(init, "architect") || !strings.Contains(init, "title A") {
+		t.Fatal(init, err)
+	}
+
+	f.commit("B", "rock", "comment", "unrelated")
+	f.commit("A", "other-agent", "comment", "third")
+	latest := strconv.FormatInt(f.commits["A"][2].Sequence, 10)
+	p.routeChange(change{TaskID: "A", Sequence: 3, Action: "ready", Reason: "commit.append"})
+	_, msg = next(t, p, 0)
+	for _, want := range []string{"事件序号 3", "最新动态（全局序号） #" + latest + " · other-agent"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("missing %q: %s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "unrelated") || strings.Contains(msg, "direction") || !strings.Contains(msg, "third") {
+		t.Fatal(msg)
+	}
+}
+
+func TestTaskLocalNumbersAcrossHandoff(t *testing.T) {
+	f := newFake()
+	p := newTestPlatform(t, f)
+	if err := p.start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.add("A", commitView{TaskSequence: 41, Author: "forge", Kind: "comment", Body: "handoff"})
+	f.commit("B", "rock", "comment", "other")
+	f.add("A", commitView{TaskSequence: 42, Author: "rock", Kind: "comment", Body: "follow up"})
+	p.routeChange(change{TaskID: "A", Sequence: 900, Action: "ready", Reason: "commit.append"})
+	_, msg := next(t, p, 0)
+	if strings.Contains(msg, "handoff") || strings.Contains(msg, "read_task") || strings.Contains(msg, "补读") {
+		t.Fatal(msg)
+	}
+	for _, want := range []string{"事件序号 900", "最新动态 #42 · rock", "follow up"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("missing %q: %s", want, msg)
+		}
 	}
 }
