@@ -407,3 +407,57 @@ func TestErrorCannotConfirmStop(t *testing.T) {
 		t.Fatal("transport error confirmed stop")
 	}
 }
+
+func sendRunnerError(t *testing.T, p *Platform, ev agentkit.MessageEvent, message string) {
+	t.Helper()
+	raw, _ := json.Marshal(map[string]string{"error": message})
+	if err := p.Send(context.Background(), agentkit.OutboundEvent{Route: ev.Envelope.Route, Type: "error", Data: raw}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLifecycleThenRunnerErrorUsesOneBudget(t *testing.T) {
+	for _, marked := range []bool{false, true} {
+		p, c, ev := started(t, newFake(), "A")
+		p.cfg.StateDir = t.TempDir()
+		p.journal = p.cfg.StateDir + "/cursor"
+		for i, delay := range []time.Duration{10 * time.Second, time.Minute, 5 * time.Minute, 0} {
+			end(t, p, ev, capsession.TurnEndData{Steps: 1, Failed: marked})
+			poll(t, p)
+			sendRunnerError(t, p, ev, "acp session/prompt: peer disconnected")
+			poll(t, p)
+			w := p.tasks["A"].work
+			if delay == 0 {
+				if w.Status != "failed" || p.queuedFor("A") {
+					t.Fatalf("retry budget: %+v", w)
+				}
+				break
+			}
+			if w.Status != "retry" || w.Retries != i+1 || w.Due.Sub(c.now()) != delay {
+				t.Fatalf("attempt %d marked %v: %+v", i, marked, w)
+			}
+			c.advance(delay)
+			ev, _ = next(t, p, 2)
+		}
+	}
+}
+
+func TestPolicyRefusalStopsAutomaticRetry(t *testing.T) {
+	for _, marked := range []bool{false, true} {
+		p, c, ev := started(t, newFake(), "A")
+		end(t, p, ev, capsession.TurnEndData{Steps: 1, Failed: marked})
+		sendRunnerError(t, p, ev, `acp session/prompt: {"code":-32603,"data":{"codexErrorInfo": "cyberPolicy"}}`)
+		poll(t, p)
+		c.advance(time.Hour)
+		poll(t, p)
+		if p.tasks["A"].work.Status != "failed" || p.queuedFor("A") {
+			t.Fatal(p.tasks["A"].work)
+		}
+	}
+}
+
+func TestPolicyRefusalIgnoresMessageText(t *testing.T) {
+	if policyRefusal(`acp session/prompt: {"data":{"codexErrorInfo":"other","message":"cyberPolicy"}}`) {
+		t.Fatal("message treated as policy code")
+	}
+}
