@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 
 	"github.com/lengzhao/agentkit"
 	capsession "github.com/lengzhao/agentkit/cap/session"
@@ -28,7 +29,7 @@ func Resolve(ctx context.Context, store agentkit.SessionStore, ws workspace.Serv
 func Prepare(ctx context.Context, store agentkit.SessionStore, ws workspace.Service) (context.Context, error) {
 	// A caller without the resolver cannot complete directory preparation.
 	// Leave both the snapshot and history boundary to the execution owner.
-	if ws == nil {
+	if ws == nil && rctx.EnvelopeFromContext(ctx).Metadata["workspaceMode"] != "fixed" {
 		return ctx, nil
 	}
 	execution, err := resolve(ctx, store, ws, true)
@@ -44,49 +45,65 @@ func resolve(ctx context.Context, store agentkit.SessionStore, ws workspace.Serv
 	if current, ok := rctx.SessionContextFromContext(ctx); ok && current.SessionID == sid {
 		return current, nil
 	}
-	value, hits, err := sessbind.StackFromContext(ctx, ws).Effective(ctx, store, sessbind.CwdBinding{})
-	if err != nil {
-		return execution, err
-	}
-	// An explicit child session binding wins; channel defaults must not replace
-	// the parent's already-resolved project directory during delegation.
-	if inherited := rctx.InheritedWorkingDirectory(ctx); inherited != "" && hits[sessbind.LevelSession] == "" {
-		value = inherited
-	}
-	var bindingErr error
-	if value != "" {
-		resolved, resolveErr := sessbind.ValidateCwd(ctx, ws, value)
-		if resolveErr == nil {
-			execution.Cwd = resolved
-		} else {
-			bindingErr = resolveErr
-			// A persisted or inherited directory can disappear (repo moved,
-			// temp dir cleaned, wrong host) or stop being reachable. Failing
-			// here would abort every later turn of the session and even make
-			// the configuration path (Resolve, behind /cwd) fail the same way,
-			// leaving no way to clear the binding. Ignore it and run in the
-			// consumer default instead; the explicit setters (session_cwd,
-			// /cwd use) still validate and reject a bad path up front.
-			slog.Warn("session context: skipping unusable cwd binding",
-				"cwd", value, "err", resolveErr)
+	var err error
+	// Only a selector crosses the message boundary. Never accept a path from metadata.
+	if mode, _ := rctx.EnvelopeFromContext(ctx).Metadata["workspaceMode"].(string); mode == "fixed" {
+		resolver, ok := ws.(workspace.DefaultDirectoryResolver)
+		if !ok {
+			return execution, fmt.Errorf("fixed workspace requires a directory resolver")
 		}
-	}
-	if execution.Cwd == "" {
-		if resolver, ok := ws.(workspace.DefaultDirectoryResolver); ok {
-			dir, err := resolver.DefaultWorkingDirectory(ctx)
-			if err != nil {
-				return execution, err
+		execution.Cwd, err = resolver.DefaultWorkingDirectory(ctx)
+		if err != nil {
+			return execution, err
+		}
+		if !filepath.IsAbs(execution.Cwd) {
+			return execution, fmt.Errorf("fixed workspace requires an absolute directory")
+		}
+	} else {
+		value, hits, err := sessbind.StackFromContext(ctx, ws).Effective(ctx, store, sessbind.CwdBinding{})
+		if err != nil {
+			return execution, err
+		}
+		// An explicit child session binding wins; channel defaults must not replace
+		// the parent's already-resolved project directory during delegation.
+		if inherited := rctx.InheritedWorkingDirectory(ctx); inherited != "" && hits[sessbind.LevelSession] == "" {
+			value = inherited
+		}
+		var bindingErr error
+		if value != "" {
+			resolved, resolveErr := sessbind.ValidateCwd(ctx, ws, value)
+			if resolveErr == nil {
+				execution.Cwd = resolved
+			} else {
+				bindingErr = resolveErr
+				// A persisted or inherited directory can disappear (repo moved,
+				// temp dir cleaned, wrong host) or stop being reachable. Failing
+				// here would abort every later turn of the session and even make
+				// the configuration path (Resolve, behind /cwd) fail the same way,
+				// leaving no way to clear the binding. Ignore it and run in the
+				// consumer default instead; the explicit setters (session_cwd,
+				// /cwd use) still validate and reject a bad path up front.
+				slog.Warn("session context: skipping unusable cwd binding",
+					"cwd", value, "err", resolveErr)
 			}
-			if dir != "" {
-				if bindingErr != nil {
-					return execution, fmt.Errorf("invalid cwd binding %q: %w; use /cwd reset (or /cwd -c reset for channel binding)", value, bindingErr)
+		}
+		if execution.Cwd == "" {
+			if resolver, ok := ws.(workspace.DefaultDirectoryResolver); ok {
+				dir, err := resolver.DefaultWorkingDirectory(ctx)
+				if err != nil {
+					return execution, err
 				}
-				if prepare {
-					if err = os.MkdirAll(dir, 0755); err != nil {
-						return execution, fmt.Errorf("create default working directory: %w", err)
+				if dir != "" {
+					if bindingErr != nil {
+						return execution, fmt.Errorf("invalid cwd binding %q: %w; use /cwd reset (or /cwd -c reset for channel binding)", value, bindingErr)
 					}
+					if prepare {
+						if err = os.MkdirAll(dir, 0755); err != nil {
+							return execution, fmt.Errorf("create default working directory: %w", err)
+						}
+					}
+					execution.Cwd = dir
 				}
-				execution.Cwd = dir
 			}
 		}
 	}
