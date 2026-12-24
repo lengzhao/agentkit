@@ -117,6 +117,7 @@ func (p *Platform) routeChange(x change) {
 			w.Status = status
 			w.Due = time.Time{}
 			if status == "queued" {
+				w.Retries = 0
 				w.Reminded = false
 				w.Continuations = 0
 			}
@@ -194,7 +195,8 @@ func (w *workState) finish(end turnEnd, poll time.Duration, continueAfter int) {
 		w.Due = now.Add(delays[w.Retries])
 		w.Retries++
 	default:
-		w.Retries = 0
+		// The runner can still report an error after the lifecycle end.
+		// Keep the failure budget until this check actually matures.
 		w.Status = "checking"
 		w.Due = now.Add(poll)
 		if w.Reminded && w.Continuations < 2 && continueAfter > 0 {
@@ -269,6 +271,9 @@ func (p *Platform) recoverEnds(ctx context.Context) error {
 		w := &st.work
 		w.Due = time.Time{}
 		w.Updated = now
+		if w.Status == "checking" {
+			w.Retries = 0
+		}
 		if !ready[id] {
 			// /tasks?mine=true excludes explicit waits. Read the authoritative
 			// detail only when this execution leaves the inbox.

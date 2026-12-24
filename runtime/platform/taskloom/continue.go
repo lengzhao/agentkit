@@ -40,7 +40,8 @@ func (p *Platform) turnEnded(out agentkit.OutboundEvent, failed bool) error {
 	}
 	failed = failed || d.Failed
 	msg := strings.NewReplacer("_", " ", "-", " ").Replace(strings.ToLower(reason))
-	permanent := false
+	// ACP policy refusals require intervention, not transport retries.
+	permanent := failed && policyRefusal(reason)
 	for _, key := range []string{"unauthorized", "forbidden", "invalid api key", "permission denied", "authentication failed", "unauthenticated", "http 401", "http 403"} {
 		if strings.Contains(msg, key) {
 			permanent = failed
@@ -82,4 +83,20 @@ func (p *Platform) queuedFor(id string) bool {
 		}
 	}
 	return false
+}
+
+// Some ACP bridges prefix the JSON-RPC error with the method name.
+// Only inspect the error code, not words in the human-readable message.
+func policyRefusal(reason string) bool {
+	if strings.EqualFold(strings.TrimSpace(reason), "cyberPolicy") {
+		return true
+	}
+	start := strings.IndexByte(reason, '{')
+	if start < 0 {
+		return false
+	}
+	var rpc struct {
+		Data struct{ CodexErrorInfo string }
+	}
+	return json.NewDecoder(strings.NewReader(reason[start:])).Decode(&rpc) == nil && strings.EqualFold(rpc.Data.CodexErrorInfo, "cyberPolicy")
 }
