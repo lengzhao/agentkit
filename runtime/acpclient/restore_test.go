@@ -2,6 +2,9 @@ package acpclient
 
 import (
 	"context"
+	"errors"
+	"github.com/lengzhao/agentkit"
+	"github.com/lengzhao/agentkit/runtime/rctx"
 	"testing"
 
 	acp "github.com/coder/acp-go-sdk"
@@ -84,5 +87,16 @@ func TestRestorerAutoFallsBackToLoad(t *testing.T) {
 	})
 	if err != nil || !ok {
 		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+}
+
+func TestTaskloomRestoreDoesNotForkBusySession(t *testing.T) {
+	ctx := rctx.WithRoute(t.Context(), agentkit.RouteRef{Platform: "taskloom"})
+	for _, reason := range []string{"session in use by another Codex client", "peer disconnected", "unauthorized", "unknown failure", "session not found"} {
+		conn := &fakeRestoreConn{resumeErr: errors.New(reason)}
+		ok, err := NewRestorer(StrategyResume).Restore(ctx, conn, capacp.SessionRestoreParams{})
+		if ok || (err == nil) != (reason == "session not found") {
+			t.Fatal(reason, ok, err)
+		}
 	}
 }

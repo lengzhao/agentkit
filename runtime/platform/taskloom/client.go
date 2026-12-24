@@ -81,6 +81,7 @@ type commitView struct {
 	Files                  []string
 	Links                  []struct{ URL string }
 	Sequence               int64
+	TaskSequence           int64
 }
 
 // taskDetail is one GET /tasks/{id} view: the task and one timeline page in
@@ -128,41 +129,18 @@ func (c *client) inbox(ctx context.Context) ([]pending, error) {
 	return out, nil
 }
 
-// commitsAfter returns the task title and its commits after a sequence, in
-// ascending order. The view carries the newest page; older pages are read
-// with ?before= until the page reaches the given sequence. With latestOnly
-// only the newest page is read: enough to learn the current sequence when
-// the history itself is not reported.
-func (c *client) commitsAfter(ctx context.Context, taskID string, after int64, latestOnly bool) (string, []commitView, error) {
-	var (
-		title  string
-		out    []commitView
-		before int64
-	)
-	for {
-		path := "/tasks/" + url.PathEscape(taskID)
-		if before > 0 {
-			path += "?before=" + strconv.FormatInt(before, 10)
-		}
-		var d taskDetail
-		if err := c.get(ctx, path, &d); err != nil {
-			return "", nil, err
-		}
-		if title == "" {
-			title = d.Task.Title
-		}
-		var page []commitView
-		for _, cv := range d.Commits {
-			if cv.Sequence > after {
-				page = append(page, cv)
-			}
-		}
-		out = append(page, out...)
-		if latestOnly || !d.Earlier || len(d.Commits) == 0 || len(page) < len(d.Commits) {
-			return title, out, nil
-		}
-		before = d.Commits[0].Sequence
+func (c *client) latest(ctx context.Context, taskID string) (string, commitView, error) {
+	var page taskDetail
+	if err := c.get(ctx, "/tasks/"+url.PathEscape(taskID), &page); err != nil {
+		return "", commitView{}, err
 	}
+	if page.Task.ID != taskID {
+		return "", commitView{}, fmt.Errorf("taskloom: task identity mismatch")
+	}
+	if len(page.Commits) == 0 {
+		return page.Task.Title, commitView{}, nil
+	}
+	return page.Task.Title, page.Commits[len(page.Commits)-1], nil
 }
 
 func (c *client) get(ctx context.Context, path string, into any) error {

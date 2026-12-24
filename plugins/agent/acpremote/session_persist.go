@@ -20,6 +20,7 @@ const defaultBindDir = "acp"
 const maxReplayMessages = 40
 
 type acpSessionBind struct {
+	InitPending  bool             `json:"initPending,omitempty"`
 	AgentID      agentkit.AgentID `json:"agentId"`
 	ACPSessionID acp.SessionId    `json:"acpSessionId"`
 	Cwd          string           `json:"cwd"`

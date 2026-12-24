@@ -3,7 +3,9 @@ package acpclient
 import (
 	"context"
 	"errors"
+	"github.com/lengzhao/agentkit/runtime/rctx"
 	"log/slog"
+	"strings"
 
 	acp "github.com/coder/acp-go-sdk"
 	capacp "github.com/lengzhao/agentkit/cap/acp"
@@ -62,6 +64,9 @@ func (r *Restorer) Restore(ctx context.Context, conn capacp.SessionRestoreConn, 
 				slog.Warn("acp-remote: session restore failed", "method", m, "session_id", params.HarnessSessionID, "acp_session_id", params.ACPSessionID, "err", err)
 			} else {
 				slog.Debug("acp-remote: session restore failed", "method", m, "session_id", params.HarnessSessionID, "acp_session_id", params.ACPSessionID, "err", err)
+			}
+			if rctx.RouteRefFromContext(ctx).Platform == "taskloom" && !sessionUnavailable(err) {
+				return false, err
 			}
 			lastErr = err
 			continue
@@ -131,4 +136,18 @@ func restoreFailureLogLevel(err error) slog.Level {
 		}
 	}
 	return slog.LevelWarn
+}
+
+func sessionUnavailable(err error) bool {
+	var rpc *acp.RequestError
+	if errors.As(err, &rpc) && rpc.Code == -32601 {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, term := range []string{"session not found", "unknown session", "session does not exist", "no rollout found for thread", "thread not found", "session/resume not supported", "session/load not supported"} {
+		if strings.Contains(msg, term) {
+			return true
+		}
+	}
+	return false
 }
