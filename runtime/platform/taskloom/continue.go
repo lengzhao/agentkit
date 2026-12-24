@@ -2,27 +2,29 @@ package taskloom
 
 import (
 	"encoding/json"
-
 	"strings"
+	"time"
 
 	"github.com/lengzhao/agentkit"
 	capsession "github.com/lengzhao/agentkit/cap/session"
 	"github.com/lengzhao/agentkit/runtime/rctx"
 )
 
-// Events arrive concurrently; only Receive mutates the journal.
+// Receive owns live task state. Send updates the durable snapshot under endMu.
 // turnEnd is one EventTurnEnd as Send saw it.
 type turnEnd struct {
 	channel                      string
+	at                           time.Time
+	shutdown                     bool
 	confirmed                    bool
 	cancelled, failed, permanent bool
 }
 
-// turnEnded runs on a runner goroutine: it only records the end for Receive.
-func (p *Platform) turnEnded(out agentkit.OutboundEvent, failed bool) {
+// Persist before acknowledging Send, even during a feed outage or shutdown.
+func (p *Platform) turnEnded(out agentkit.OutboundEvent, failed bool) error {
 	target, ok := rctx.RouteTargetFromRoute(out.Route)
 	if !ok || target.ChannelID == "" {
-		return
+		return nil
 	}
 	var d capsession.TurnEndData
 	_ = json.Unmarshal(out.Data, &d)
@@ -46,16 +48,26 @@ func (p *Platform) turnEnded(out agentkit.OutboundEvent, failed bool) {
 		}
 	}
 	p.endMu.Lock()
-	p.ended = append(p.ended, turnEnd{confirmed: out.Type == agentkit.EventTurnEnd, permanent: permanent, channel: target.ChannelID, cancelled: d.Cancelled, failed: failed})
-	p.endMu.Unlock()
+	defer p.endMu.Unlock()
+	end := turnEnd{at: p.now(), shutdown: d.StopReason == "shutdown", confirmed: out.Type == agentkit.EventTurnEnd, permanent: permanent, channel: target.ChannelID, cancelled: d.Cancelled, failed: failed}
+	p.ended = append(p.ended, end)
+	if p.lastWrite == "" {
+		return nil
+	}
+	var page journalPage
+	if err := json.Unmarshal([]byte(p.lastWrite), &page); err != nil {
+		return err
+	}
+	p.finishSnapshot(&page, end)
+	return p.savePage(page)
 }
 
 // taskOf accepts a raw task ID or a host-prefixed channel (AgentDock).
-func (p *Platform) taskOf(channel string) string {
-	if _, ok := p.tasks[channel]; ok {
+func taskOf[T any](tasks map[string]T, channel string) string {
+	if _, ok := tasks[channel]; ok {
 		return channel
 	}
-	for id := range p.tasks {
+	for id := range tasks {
 		if strings.HasSuffix(channel, "-"+id) || strings.HasSuffix(channel, ":"+id) {
 			return id
 		}
@@ -63,7 +75,6 @@ func (p *Platform) taskOf(channel string) string {
 	return ""
 }
 
-// wakeDue wakes the due tasks that still wait on the Agent, with one inbox read.
 func (p *Platform) queuedFor(id string) bool {
 	for _, q := range p.queue {
 		if q.task == id {

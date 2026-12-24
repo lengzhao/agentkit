@@ -22,7 +22,11 @@ func (p *Platform) listen(ctx context.Context) error {
 	}
 	u.RawQuery = url.Values{"cursor": {p.cursor}}.Encode()
 	dial := websocket.Dialer{Proxy: http.ProxyFromEnvironment, HandshakeTimeout: p.api.http.Timeout}
-	c, resp, err := dial.DialContext(ctx, u.String(), http.Header{"Authorization": {p.api.authorization}})
+	auth, err := p.api.authHeader()
+	if err != nil {
+		return err
+	}
+	c, resp, err := dial.DialContext(ctx, u.String(), http.Header{"Authorization": {auth}})
 	if resp != nil {
 		resp.Body.Close()
 	}

@@ -21,7 +21,15 @@ import (
 type client struct {
 	base          string
 	authorization string
+	currentAuth   func() (string, error)
 	http          *http.Client
+}
+
+func (c *client) authHeader() (string, error) {
+	if c.currentAuth != nil {
+		return c.currentAuth()
+	}
+	return c.authorization, nil
 }
 
 // errGone is a task the Agent may no longer read (404/403): removed from the
@@ -176,7 +184,11 @@ func (c *client) do(ctx context.Context, method, path string, payload any, idemp
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", c.authorization)
+	auth, err := c.authHeader()
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", auth)
 	req.Header.Set("Accept", "application/json")
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")

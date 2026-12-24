@@ -118,20 +118,21 @@ type Platform struct {
 	sleep  func(context.Context, time.Duration) error
 
 	// State touched only by the runner's Receive loop.
-	me                 string
-	cursor             string
-	started            bool
-	queue              []queued
-	backoff            time.Duration
-	retryStream        time.Time
-	journal, lastWrite string
-	tasks              map[string]*taskState
-	now                func() time.Time
+	me          string
+	cursor      string
+	started     bool
+	queue       []queued
+	backoff     time.Duration
+	retryStream time.Time
+	journal     string
+	tasks       map[string]*taskState
+	now         func() time.Time
 
 	// Turn ends reported by Send, which runs on the runner's goroutines;
 	// Receive takes them under endMu and handles them on its own loop.
-	endMu sync.Mutex
-	ended []turnEnd
+	endMu     sync.Mutex
+	lastWrite string
+	ended     []turnEnd
 }
 
 // queued is one wake waiting to be returned by Receive.
@@ -164,6 +165,22 @@ func NewWithAuthorization(cfg Config, authorization string) (agentkit.Platform, 
 		return nil, errors.New("platform/taskloom: empty authorization")
 	}
 	return platformWithAuth(cfg, authorization), nil
+}
+
+// NewWithAuthorizationSource keeps the same feed and journal across credential
+// rotation. The host verifies each lease for the same tenant and Agent before
+// publishing it. The source must be safe for concurrent HTTP, WS and MCP reads.
+func NewWithAuthorizationSource(cfg Config, current func() (string, error)) (agentkit.Platform, error) {
+	cfg.SetDefaults()
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if current == nil {
+		return nil, errors.New("platform/taskloom: missing authorization source")
+	}
+	p := platformWithAuth(cfg, "")
+	p.api.currentAuth = current
+	return p, nil
 }
 
 func platformWithAuth(cfg Config, auth string) *Platform {
@@ -500,10 +517,10 @@ func (p *Platform) Send(_ context.Context, out agentkit.OutboundEvent) error {
 	switch out.Type {
 	case agentkit.EventTurnEnd:
 		slog.Info("taskloom turn end", "session", rctx.OutboundRouteID(out), "data", truncate(string(out.Data), 300))
-		p.turnEnded(out, false)
+		return p.turnEnded(out, false)
 	case "error":
-		p.turnEnded(out, true)
 		slog.Warn("taskloom turn error", "session", rctx.OutboundRouteID(out), "data", truncate(string(out.Data), 500))
+		return p.turnEnded(out, true)
 	}
 	return nil
 }
@@ -574,9 +591,13 @@ func (p *Platform) SessionMCPServers(ctx context.Context) ([]capacp.SessionMCPSe
 	if err := p.checkRoute(route); err != nil {
 		return nil, err
 	}
+	auth, err := p.api.authHeader()
+	if err != nil {
+		return nil, err
+	}
 	return []capacp.SessionMCPServer{{HTTP: &capacp.HTTPMCPServer{
 		Name: platformID, URL: p.api.base + "/mcp", Type: "streamable-http",
-		Headers: map[string]string{"Authorization": p.api.authorization},
+		Headers: map[string]string{"Authorization": auth},
 	}}}, nil
 }
 
