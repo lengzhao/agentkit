@@ -450,25 +450,19 @@ func TestAccountScopedSessions(t *testing.T) {
 		p.routeChange(change{TaskID: "same-task", Action: "ready", Sequence: 1})
 		msg, text := next(t, p, 0)
 		got := strings.ReplaceAll(p.api.authorization, "/", " ")
-		if !strings.HasPrefix(text, "[Taskloom Agent 角色说明]\n"+got+"\n\n[Taskloom]") || rctx.ResolveEnvelope(msg, rctx.RoutePolicy{}).Conversation != env.Conversation {
+		if !strings.HasPrefix(text, "[Taskloom]") || strings.Contains(text, got) || rctx.ResolveEnvelope(msg, rctx.RoutePolicy{}).Conversation != env.Conversation {
 			t.Fatal("wrong role or route", text)
 		}
 		p.routeChange(change{TaskID: "same-task", Action: "ready", Sequence: 2})
 		if _, text := next(t, p, 0); text == "" || strings.Contains(text, got) {
 			t.Fatal("duplicate role", text)
 		}
-		got, err := p.readRole(t.Context(), env.Route)
-		if err != nil || got != strings.ReplaceAll(p.api.authorization, "/", " ") {
-			t.Fatalf("incorrect role %q: %v", got, err)
-		}
+
 	}
 	checkRole(first, base)
 	for _, p := range []*Platform{makePlatform("two", "tenant/dev"), makePlatform("one", "tenant/dev"), makePlatform("one", "other/architect")} {
 		other := rctx.ResolveEnvelope(p.event("same-task", "wake"), rctx.RoutePolicy{})
 		checkRole(p, other)
-		if prompt, err := p.readRole(t.Context(), base.Route); err == nil || prompt != "" {
-			t.Fatal("cross-account prompt")
-		}
 		if base.Conversation == other.Conversation || base.Workspace == other.Workspace || rctx.ActiveEntryKey(base.Route, rctx.RoutePolicy{}, "") == rctx.ActiveEntryKey(other.Route, rctx.RoutePolicy{}, "") {
 			t.Fatal("shared session scope")
 		}
@@ -482,23 +476,25 @@ func TestAccountScopedSessions(t *testing.T) {
 	}
 }
 
-func TestRoleOnDispatchAndRecovery(t *testing.T) {
+func TestProfileMetadataOnDispatchAndRecovery(t *testing.T) {
 	f := newFake()
 	f.role = "old"
 	p := newTestPlatform(t, f)
+	p.cfg.ProfileMetadataKey = "profile"
 	p.cfg.StateDir = t.TempDir()
 	if err := p.start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	p.routeChange(change{TaskID: "A", Action: "ready", Sequence: 1})
 	p.routeChange(change{TaskID: "A", Action: "ready", Sequence: 2})
+	p.profileUntil = time.Time{}
 	f.set(func() { f.role = "architect"; f.down = true })
 	p.sleep = func(context.Context, time.Duration) error { return context.Canceled }
-	if _, err := p.Receive(t.Context()); err != context.Canceled || p.state("A").inlineSent || len(p.queue) != 1 {
+	if _, err := p.Receive(t.Context()); err != context.Canceled || len(p.queue) != 1 {
 		t.Fatal("failed read consumed wake", err)
 	}
 	f.set(func() { f.down = false })
-	if _, text := next(t, p, 0); strings.Count(text, "architect") != 1 {
+	if ev, text := next(t, p, 0); strings.Contains(text, "architect") || ev.Envelope.Metadata["profile"].(map[string]any)["prompt"] != "architect" {
 		t.Fatal(text)
 	}
 	p.routeChange(change{TaskID: "A", Action: "stop", Sequence: 3})
@@ -514,7 +510,7 @@ func TestRoleOnDispatchAndRecovery(t *testing.T) {
 	if err := q.start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if _, text := next(t, q, 0); !strings.Contains(text, "tester") || strings.Contains(text, "architect") {
+	if ev, text := next(t, q, 0); strings.Contains(text, "tester") || strings.Contains(text, "architect") || ev.Envelope.Metadata["profile"].(map[string]any)["prompt"] != "tester" {
 		t.Fatal(text)
 	}
 	if strings.Contains(q.lastWrite, "tester") || strings.Contains(q.lastWrite, "architect") {
@@ -532,11 +528,11 @@ func TestVisibleProjectEventsDoNotCreateWork(t *testing.T) {
 	}
 }
 
-func TestACPInstructionsAndDeltaIsolation(t *testing.T) {
+func TestTaskDeltaWithoutRoleInjection(t *testing.T) {
 	f := newFake()
 	f.role = "architect"
 	p := newTestPlatform(t, f)
-	p.cfg.ACPInitialization = true
+
 	if err := p.start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -544,15 +540,10 @@ func TestACPInstructionsAndDeltaIsolation(t *testing.T) {
 	f.commit("A", "rock", "comment", "second direction")
 	p.routeChange(change{TaskID: "A", Sequence: 1, Action: "ready", Reason: "commit.append"})
 	p.routeChange(change{TaskID: "A", Sequence: 2, Action: "ready", Reason: "commit.append"})
-	ev, msg := next(t, p, 0)
+	_, msg := next(t, p, 0)
 	if strings.Contains(msg, "architect") || strings.Count(msg, "direction") != 1 || !strings.Contains(msg, "second direction") {
 		t.Fatal(msg)
 	}
-	init, err := p.SessionInstructions(rctx.ApplyEnvelopeToContext(t.Context(), ev.Envelope))
-	if err != nil || !strings.Contains(init, "architect") || !strings.Contains(init, "title A") {
-		t.Fatal(init, err)
-	}
-
 	f.commit("B", "rock", "comment", "unrelated")
 	f.commit("A", "other-agent", "comment", "third")
 	latest := strconv.FormatInt(f.commits["A"][2].Sequence, 10)
@@ -593,7 +584,7 @@ func TestAuthenticatedProfileMetadata(t *testing.T) {
 	f := newFake()
 	f.role = "initial"
 	p := newTestPlatform(t, f)
-	p.cfg.ACPInitialization = true
+
 	p.cfg.ProfileMetadataKey = "local.profile"
 	now := time.Now()
 	p.now = func() time.Time { return now }

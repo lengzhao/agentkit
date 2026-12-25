@@ -3,7 +3,7 @@ package acpremote
 import (
 	"context"
 	"encoding/json"
-	"errors"
+
 	"github.com/lengzhao/agentkit/runtime/rctx"
 	"os"
 	"path/filepath"
@@ -525,23 +525,11 @@ func TestACPConfigNavigationHasNoHelpCommand(t *testing.T) {
 	}
 }
 
-type taskInitProbe struct {
-	turnMCPProbe
-	calls int
-}
-
-func (p *taskInitProbe) SessionInstructions(ctx context.Context) (string, error) {
-	p.calls++
-	if p.calls == 1 {
-		return "", errors.New("role unavailable")
-	}
-	return "test-role", nil
-}
-func TestTaskloomFirstBusinessPrompt(t *testing.T) {
+func TestTaskloomForwardsOnlyCurrentEvent(t *testing.T) {
 	a, cmd := configTestRuntime(t, "claude", "replay")
 	marker := filepath.Join(t.TempDir(), "prompts.jsonl")
 	a.cfg.Env["AGENTKIT_CONFIG_PROMPTS"] = marker
-	probe := &taskInitProbe{}
+	probe := &turnMCPProbe{}
 	orig := a.pool.newBridgeFn
 	a.pool.newBridgeFn = func() *bridge { b := orig(); b.sessionMCP = probe; return b }
 	mem, err := sessstore.NewMemory(sessstore.MemoryConfig{ID: "task"})
@@ -560,9 +548,6 @@ func TestTaskloomFirstBusinessPrompt(t *testing.T) {
 	run := func() error {
 		return a.RunTurn(ctx, agentkit.TurnInput{Message: agentkit.ModelMessage{Role: "user", Content: []agentkit.ContentPart{{Type: "text", Text: "current event"}}}, Emit: func(context.Context, agentkit.OutboundEvent) error { return nil }})
 	}
-	if err := run(); err == nil || !strings.Contains(err.Error(), "role unavailable") {
-		t.Fatal(err)
-	}
 	for i := 0; i < 3; i++ {
 		if i == 2 {
 			requireBridge(t, a, "task").releaseSubprocess()
@@ -576,7 +561,13 @@ func TestTaskloomFirstBusinessPrompt(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-	if len(lines) != 3 || probe.calls != 2 || strings.Count(string(raw), "test-role") != 1 || !strings.Contains(lines[0], "test-role") || strings.Contains(string(raw), "previous assistant") || strings.Count(string(raw), "current event") != 3 {
-		t.Fatal(string(raw), probe.calls)
+	if len(lines) != 3 {
+		t.Fatal(string(raw))
+	}
+	for _, line := range lines {
+		var blocks []struct{ Type, Text string }
+		if err := json.Unmarshal([]byte(line), &blocks); err != nil || len(blocks) != 1 || blocks[0].Type != "text" || blocks[0].Text != "current event" {
+			t.Fatal(line)
+		}
 	}
 }

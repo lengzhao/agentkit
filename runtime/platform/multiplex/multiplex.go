@@ -264,15 +264,3 @@ func (m *Platform) SessionMCPServers(ctx context.Context) ([]capacp.SessionMCPSe
 	}
 	return provider.SessionMCPServers(ctx)
 }
-
-func (m *Platform) SessionInstructions(ctx context.Context) (string, error) {
-	route := rctx.RouteRefFromContext(ctx)
-	leaf, ok := m.platforms[route.DestinationID()]
-	if !ok || leaf.(agentkit.PlatformIdentifier).PlatformID() != route.Platform {
-		return "", fmt.Errorf("multiplex: invalid session source route")
-	}
-	if provider, ok := leaf.(capacp.SessionInitializer); ok {
-		return provider.SessionInstructions(ctx)
-	}
-	return "", nil
-}

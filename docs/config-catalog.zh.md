@@ -879,7 +879,6 @@ Keep each section concise. Preserve exact file paths, function names, and error 
 
 | config 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `acpInitialization` | `bool` | — | ACPInitialization delegates role injection to the authenticated ACP bridge. |
 | `profileMetadataKey` | `string` | — | ProfileMetadataKey opts into transient authenticated profile delivery. The host must consume and strip this field before dispatch. |
 | `agentId` | `agentkit.AgentID` | — | AgentID optionally selects a strict AgentKit target for task wakes. Empty retains legacy bindings and steering. |
 | `baseUrl` | `string` | — | BaseURL is the Taskloom API root, e.g. http://taskloom:8899/v1. |
