@@ -143,6 +143,7 @@ type Platform struct {
 
 // queued is one wake waiting to be returned by Receive.
 type queued struct {
+	brief   string
 	delta   bool
 	control bool
 	task    string
@@ -219,7 +220,7 @@ func (p *Platform) Receive(ctx context.Context) (agentkit.MessageEvent, error) {
 			q := p.queue[0]
 			st := p.state(q.task)
 			old := st.work
-			text, seq, err := p.dispatchText(ctx, q, old.LastCommit)
+			text, seq, err := p.dispatchText(ctx, q, old)
 			if err == nil && !q.control && p.cfg.ProfileMetadataKey != "" {
 				err = p.attachProfile(ctx, &q.ev)
 			}
@@ -244,6 +245,7 @@ func (p *Platform) Receive(ctx context.Context) (agentkit.MessageEvent, error) {
 			q.ev.Message.Content = []agentkit.ContentPart{{Type: "text", Text: text}}
 			st.work.LastCommit = seq
 			if !q.control {
+				st.work.FirstWakeSent = true
 				st.work.Status = "running"
 				st.work.Updated = p.now()
 			}
@@ -475,7 +477,7 @@ func (p *Platform) wakeIfNew(ctx context.Context, it pending) error {
 	case "interrupted", "stopping", "failed", "retry":
 		return nil
 	}
-	title, latest, err := p.api.latest(ctx, it.TaskID)
+	task, latest, err := p.api.latest(ctx, it.TaskID)
 	if errors.Is(err, errGone) {
 		return nil // lost between the inbox read and this one; the next change says more
 	}
@@ -498,7 +500,8 @@ func (p *Platform) wakeIfNew(ctx context.Context, it pending) error {
 	st.work.Waiting = false
 	st.work.Updated = p.now()
 	slog.Info("taskloom wake", "task", it.TaskID, "next_actor", it.NextActor, "entered", entered, "has_update", delta != "")
-	p.queue = append(p.queue, queued{task: it.TaskID, ev: p.event(it.TaskID, fmt.Sprintf("[Taskloom] 任务 %s「%s」现在等你处理（你的角色：%s）。", it.TaskID, title, it.NextActor)+delta)})
+	text := fmt.Sprintf("[Taskloom] 任务 %s「%s」现在等你处理（你的角色：%s）。", it.TaskID, task.Title, it.NextActor)
+	p.queue = append(p.queue, queued{task: it.TaskID, ev: p.event(it.TaskID, text+delta), brief: task.summary()})
 	return nil
 }
 
@@ -598,17 +601,39 @@ func (p *Platform) SessionMCPServers(ctx context.Context) ([]capacp.SessionMCPSe
 
 // Task changes may be coalesced. Use a separate timeline watermark: event
 // sequence numbers are not commit IDs. Persist only the cursor, never bodies.
-func (p *Platform) dispatchText(ctx context.Context, q queued, after int64) (string, int64, error) {
+func (p *Platform) dispatchText(ctx context.Context, q queued, work workState) (string, int64, error) {
+	after := work.LastCommit
+	first := !q.control && !work.FirstWakeSent
 	text := q.ev.Message.Content[0].Text
 	if !q.delta {
+		if first {
+			text += q.brief
+		}
 		return text, after, nil
 	}
-	_, latest, err := p.api.latest(ctx, q.task)
+	task, latest, err := p.api.latest(ctx, q.task)
 	if err != nil {
 		return "", after, err
 	}
 	delta, last := p.latestText(latest, after)
+	if first {
+		text += task.summary()
+	}
 	return text + delta, last, nil
+}
+
+func (t taskBrief) summary() string {
+	var b strings.Builder
+	if goal := strings.TrimSpace(t.Goal); goal != "" {
+		b.WriteString("\n目标：" + truncate(goal, 1200))
+	}
+	if criteria := strings.TrimSpace(t.Criteria); criteria != "" {
+		b.WriteString("\n验收标准：" + truncate(criteria, 1200))
+	}
+	if b.Len() > 0 {
+		b.WriteString("\n以上为任务摘要。实时状态、操作权限及完整内容以 read_task 为准。")
+	}
+	return b.String()
 }
 
 // Never substitute an older message when the latest commit is filtered.

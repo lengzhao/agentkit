@@ -21,8 +21,9 @@ import (
 // One record per task, scoped by API, installation, tenant and authenticated
 // subject. No credentials, prompts or tool output are written to the journal.
 type workState struct {
-	Sequence   int64
-	LastCommit int64 `json:",omitempty"`
+	Sequence      int64
+	FirstWakeSent bool  `json:",omitempty"`
+	LastCommit    int64 `json:",omitempty"`
 	// Do not redeliver the same reminder after a second crash. Old journals
 	// predate this field and may contain a reminder that was silently skipped.
 	InterruptedAt int64 `json:",omitempty"`
@@ -460,7 +461,12 @@ func (p *Platform) restore(ctx context.Context, v viewer) (bool, error) {
 			w.interrupt(p.now())
 		case "queued":
 			if ready[id] {
-				p.queue = append(p.queue, queued{task: id, ev: p.event(id, fmt.Sprintf("[Taskloom] 任务 %s 尚未派发。先 read_task 核对已有操作，避免重复。", id))})
+				// The journal has no message body. Rebuild an undelivered first wake.
+				if !w.FirstWakeSent {
+					w.LastCommit = 0
+				}
+				ev := p.event(id, fmt.Sprintf("[Taskloom] 任务 %s 尚未派发。先 read_task 核对已有操作，避免重复。", id))
+				p.queue = append(p.queue, queued{task: id, ev: ev, delta: !w.FirstWakeSent})
 			} else {
 				w.Status = "checking"
 				w.Due = p.now()

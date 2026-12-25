@@ -84,10 +84,12 @@ type commitView struct {
 	TaskSequence           int64
 }
 
+type taskBrief struct{ ID, Title, Goal, Criteria string }
+
 // taskDetail is one GET /tasks/{id} view: the task and one timeline page in
 // ascending order; Earlier tells that older commits precede the page.
 type taskDetail struct {
-	Task    struct{ ID, Title string }
+	Task    taskBrief
 	Commits []commitView
 	Earlier bool
 }
@@ -129,18 +131,18 @@ func (c *client) inbox(ctx context.Context) ([]pending, error) {
 	return out, nil
 }
 
-func (c *client) latest(ctx context.Context, taskID string) (string, commitView, error) {
+func (c *client) latest(ctx context.Context, taskID string) (taskBrief, commitView, error) {
 	var page taskDetail
 	if err := c.get(ctx, "/tasks/"+url.PathEscape(taskID), &page); err != nil {
-		return "", commitView{}, err
+		return taskBrief{}, commitView{}, err
 	}
 	if page.Task.ID != taskID {
-		return "", commitView{}, fmt.Errorf("taskloom: task identity mismatch")
+		return taskBrief{}, commitView{}, fmt.Errorf("taskloom: task identity mismatch")
 	}
 	if len(page.Commits) == 0 {
-		return page.Task.Title, commitView{}, nil
+		return page.Task, commitView{}, nil
 	}
-	return page.Task.Title, page.Commits[len(page.Commits)-1], nil
+	return page.Task, page.Commits[len(page.Commits)-1], nil
 }
 
 func (c *client) get(ctx context.Context, path string, into any) error {

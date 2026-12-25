@@ -17,17 +17,18 @@ import (
 
 // fakeTaskloom serves the read endpoints the adapter uses from mutable state.
 type fakeTaskloom struct {
-	mu          sync.Mutex
-	down        bool
-	waitingTask string
-	events      []change
-	inbox       []pending
-	commits     map[string][]commitView
-	gone        map[string]bool
-	role        string
-	auth        string
-	floor       int      // cursors below this were cleaned up: 409 resync_required
-	reads       []string // task view requests, path and query
+	mu             sync.Mutex
+	down           bool
+	waitingTask    string
+	events         []change
+	inbox          []pending
+	commits        map[string][]commitView
+	gone           map[string]bool
+	role           string
+	goal, criteria string
+	auth           string
+	floor          int      // cursors below this were cleaned up: 409 resync_required
+	reads          []string // task view requests, path and query
 }
 
 func newFake() *fakeTaskloom {
@@ -97,6 +98,7 @@ func (f *fakeTaskloom) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		d := taskDetail{}
+		d.Task.Goal, d.Task.Criteria = f.goal, f.criteria
 		d.Task.ID, d.Task.Title = id, "title "+id
 		if len(page) > 100 {
 			page, d.Earlier = page[len(page)-100:], true
@@ -170,6 +172,7 @@ func next(t *testing.T, p *Platform, polls int) (agentkit.MessageEvent, string) 
 
 func TestWakesOncePerTaskAndIgnoresOwnCommits(t *testing.T) {
 	f := newFake()
+	f.goal, f.criteria = "首要目标", "验收条件"
 	f.commit("A", "alice", "comment", "please do A")
 	f.set(func() {
 		f.inbox = []pending{{TaskID: "A", Title: "A", NextActor: "assignee", ForMe: true}, {TaskID: "B", NextActor: "assignee"}}
@@ -177,7 +180,7 @@ func TestWakesOncePerTaskAndIgnoresOwnCommits(t *testing.T) {
 	p := newTestPlatform(t, f)
 
 	_, text := next(t, p, 1)
-	if !strings.Contains(text, "任务 A") || !strings.Contains(text, "please do A") {
+	if !strings.Contains(text, "任务 A") || !strings.Contains(text, "please do A") || !strings.Contains(text, "目标：首要目标") || !strings.Contains(text, "验收标准：验收条件") {
 		t.Fatalf("first wake should include latest message: %q", text)
 	}
 	if _, text := next(t, p, 1); text != "" {
@@ -191,7 +194,7 @@ func TestWakesOncePerTaskAndIgnoresOwnCommits(t *testing.T) {
 
 	f.commit("A", "alice", "comment", "also cover B")
 	_, text = next(t, p, 3)
-	if !strings.Contains(text, "alice") || !strings.Contains(text, "also cover B") || strings.Contains(text, "working on it") {
+	if !strings.Contains(text, "alice") || !strings.Contains(text, "also cover B") || strings.Contains(text, "working on it") || strings.Contains(text, "首要目标") || strings.Contains(text, "验收条件") {
 		t.Fatalf("wake should carry only others' new commits: %q", text)
 	}
 }
@@ -505,15 +508,15 @@ func TestProfileMetadataOnDispatchAndRecovery(t *testing.T) {
 	if err := p.persist(); err != nil {
 		t.Fatal(err)
 	}
-	f.set(func() { forMe("B")(f); f.role = "tester" })
+	f.set(func() { forMe("B")(f); f.role = "tester"; f.goal = "恢复目标" })
 	q := newPlatform(p.cfg, p.api)
 	if err := q.start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if ev, text := next(t, q, 0); strings.Contains(text, "tester") || strings.Contains(text, "architect") || ev.Envelope.Metadata["profile"].(map[string]any)["prompt"] != "tester" {
+	if ev, text := next(t, q, 0); !strings.Contains(text, "恢复目标") || strings.Contains(text, "tester") || strings.Contains(text, "architect") || ev.Envelope.Metadata["profile"].(map[string]any)["prompt"] != "tester" {
 		t.Fatal(text)
 	}
-	if strings.Contains(q.lastWrite, "tester") || strings.Contains(q.lastWrite, "architect") {
+	if strings.Contains(q.lastWrite, "恢复目标") || strings.Contains(q.lastWrite, "tester") || strings.Contains(q.lastWrite, "architect") {
 		t.Fatal("role persisted to journal")
 	}
 }
@@ -600,5 +603,27 @@ func TestAuthenticatedProfileMetadata(t *testing.T) {
 			t.Fatal("bad profile delivery", i)
 		}
 		now = now.Add(time.Minute)
+	}
+}
+
+func TestFirstReadySummary(t *testing.T) {
+	f := newFake()
+	f.goal, f.criteria = strings.Repeat("测", 1201), " 检查结果 "
+	p := newTestPlatform(t, f)
+	if err := p.start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range []string{"A", "A", "B"} {
+		f.commit(id, "rock", "comment", "最新留言")
+		p.routeChange(change{TaskID: id, Sequence: int64(i + 1), Action: "ready", Reason: "commit.append"})
+		_, msg := next(t, p, 0)
+		if len(f.reads) != i+1 || strings.Count(msg, "最新留言") != 1 {
+			t.Fatal(f.reads, msg)
+		}
+		for _, part := range []string{"目标：" + strings.Repeat("测", 1200) + "…", "验收标准：检查结果", "read_task"} {
+			if strings.Contains(msg, part) != (i != 1) {
+				t.Fatal(msg)
+			}
+		}
 	}
 }
