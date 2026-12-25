@@ -453,7 +453,7 @@ func (p *Platform) restore(ctx context.Context, v viewer) (bool, error) {
 	}
 	for id, w := range page.Tasks {
 		st := p.state(id)
-		st.woken = true
+
 		st.waiting = ready[id]
 		switch w.Status {
 		case "running", "stopping":

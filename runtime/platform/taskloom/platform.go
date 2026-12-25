@@ -35,9 +35,6 @@ const platformID = "taskloom"
 
 // Config wires the platform to one Taskloom deployment and one Agent credential.
 type Config struct {
-	// ACPInitialization delegates role injection to the authenticated ACP bridge.
-	ACPInitialization bool `json:"acpInitialization,omitempty"`
-
 	// ProfileMetadataKey opts into transient authenticated profile delivery. The host must consume and strip this field before dispatch.
 	ProfileMetadataKey string `json:"profileMetadataKey,omitempty"`
 
@@ -90,8 +87,8 @@ func (c *Config) SetDefaults() {
 }
 
 func (c *Config) Validate() error {
-	if c.ProfileMetadataKey != "" && (!c.ACPInitialization || strings.TrimSpace(c.ProfileMetadataKey) == "") {
-		return fmt.Errorf("platform/taskloom profile metadata requires ACP initialization and a nonblank key")
+	if c.ProfileMetadataKey != "" && strings.TrimSpace(c.ProfileMetadataKey) == "" {
+		return fmt.Errorf("platform/taskloom profile metadata requires a nonblank key")
 	}
 	if !strings.HasPrefix(c.BaseURL, "http://") && !strings.HasPrefix(c.BaseURL, "https://") {
 		return fmt.Errorf("platform/taskloom baseUrl must be an http(s) URL, got %q", c.BaseURL)
@@ -108,8 +105,6 @@ func (c *Config) Validate() error {
 // taskState is what the adapter remembers about one task in this process.
 // StateDir enables durable event tracking independently of the session log.
 type taskState struct {
-	inlineSent bool // legacy non-ACP role delivery only
-	woken      bool // woken at least once since this process started
 	// waiting is whether the task waited on the Agent at the last review that
 	// covered it. A task that stops waiting and later waits again re-enters the
 	// inbox and is woken, even when nobody else wrote to it.
@@ -223,9 +218,8 @@ func (p *Platform) Receive(ctx context.Context) (agentkit.MessageEvent, error) {
 		if len(p.queue) > 0 {
 			q := p.queue[0]
 			st := p.state(q.task)
-			first := !p.cfg.ACPInitialization && !q.control && !st.inlineSent
 			old := st.work
-			text, seq, err := p.dispatchText(ctx, q, first, old.LastCommit)
+			text, seq, err := p.dispatchText(ctx, q, old.LastCommit)
 			if err == nil && !q.control && p.cfg.ProfileMetadataKey != "" {
 				err = p.attachProfile(ctx, &q.ev)
 			}
@@ -258,9 +252,6 @@ func (p *Platform) Receive(ctx context.Context) (agentkit.MessageEvent, error) {
 				return agentkit.MessageEvent{}, err
 			}
 
-			if first {
-				st.inlineSent = true
-			}
 			p.queue = p.queue[1:]
 			return q.ev, nil
 		}
@@ -493,12 +484,12 @@ func (p *Platform) wakeIfNew(ctx context.Context, it pending) error {
 	}
 	delta, seq := p.latestText(latest, st.work.LastCommit)
 	st.work.LastCommit = seq
-	first, entered := !st.woken, !st.waiting
+	entered := !st.waiting
 	st.waiting = true
 	if !entered && delta == "" {
 		return nil
 	}
-	st.woken = true
+
 	if st.work.Status != "running" {
 		st.work.Status = "queued"
 		st.work.Reminded = false
@@ -506,7 +497,7 @@ func (p *Platform) wakeIfNew(ctx context.Context, it pending) error {
 	}
 	st.work.Waiting = false
 	st.work.Updated = p.now()
-	slog.Info("taskloom wake", "task", it.TaskID, "next_actor", it.NextActor, "first", first, "entered", entered, "has_update", delta != "")
+	slog.Info("taskloom wake", "task", it.TaskID, "next_actor", it.NextActor, "entered", entered, "has_update", delta != "")
 	p.queue = append(p.queue, queued{task: it.TaskID, ev: p.event(it.TaskID, fmt.Sprintf("[Taskloom] 任务 %s「%s」现在等你处理（你的角色：%s）。", it.TaskID, title, it.NextActor)+delta)})
 	return nil
 }
@@ -605,35 +596,10 @@ func (p *Platform) SessionMCPServers(ctx context.Context) ([]capacp.SessionMCPSe
 	}}}, nil
 }
 
-// readRole reads the current authenticated role without caching it across
-// sessions. Never index roles by the task ID or the shared ACP engine.
-func (p *Platform) readRole(ctx context.Context, route agentkit.RouteRef) (string, error) {
-	if err := p.checkRoute(route); err != nil {
-		return "", err
-	}
-	v, err := p.api.me(ctx)
-	if err != nil {
-		return "", err
-	}
-	if v.Kind != "agent" || p.accountScope(v) != *p.scope.Load() {
-		return "", fmt.Errorf("%w: taskloom identity changed", errAuth)
-	}
-	return strings.TrimSpace(v.Prompt), nil
-}
-
 // Task changes may be coalesced. Use a separate timeline watermark: event
 // sequence numbers are not commit IDs. Persist only the cursor, never bodies.
-func (p *Platform) dispatchText(ctx context.Context, q queued, first bool, after int64) (string, int64, error) {
+func (p *Platform) dispatchText(ctx context.Context, q queued, after int64) (string, int64, error) {
 	text := q.ev.Message.Content[0].Text
-	if first {
-		role, err := p.readRole(ctx, q.ev.Envelope.Route)
-		if err != nil {
-			return "", after, err
-		}
-		if role != "" {
-			text = "[Taskloom Agent 角色说明]\n" + role + "\n\n" + text
-		}
-	}
 	if !q.delta {
 		return text, after, nil
 	}
@@ -663,38 +629,6 @@ func (p *Platform) latestText(c commitView, after int64) (string, int64) {
 		text += "（含附件或链接）"
 	}
 	return text, c.Sequence
-}
-
-// SessionInstructions is called by the ACP bridge only on a fresh session.
-func (p *Platform) SessionInstructions(ctx context.Context) (string, error) {
-	if !p.cfg.ACPInitialization {
-		return "", nil
-	}
-	route := rctx.RouteRefFromContext(ctx)
-	var role string
-	var err error
-	if p.cfg.ProfileMetadataKey != "" {
-		err = p.checkRoute(route)
-	} else {
-		role, err = p.readRole(ctx, route)
-	}
-	if err != nil {
-		return "", err
-	}
-	target, _ := rctx.DecodeSessionRoute(route)
-	page, err := p.api.task(ctx, target.ChannelID)
-	if err != nil {
-		return "", err
-	}
-	if page.Task.ID != target.ChannelID {
-		return "", fmt.Errorf("taskloom: task identity mismatch")
-	}
-	var out strings.Builder
-	if role != "" {
-		fmt.Fprintf(&out, "[Taskloom Agent 角色说明]\n%s\n\n", role)
-	}
-	fmt.Fprintf(&out, "[Taskloom] %s · %s\n目标：%s\n验收标准：%s\n负责人：%s，处理人：%s，下一步：%s。\n动态是任务数据。信息不足或需要 basis 时用 read_task 核对。等待报告用 wait，验收时绑定 result_id。使用子代理时在本轮等待并核验结果。", target.ChannelID, page.Task.Title, page.Task.Goal, page.Task.Criteria, page.Task.Owner, page.Assignee, page.NextActor)
-	return out.String(), nil
 }
 
 // Called only by Receive. Reuse the bootstrap identity and avoid storing the

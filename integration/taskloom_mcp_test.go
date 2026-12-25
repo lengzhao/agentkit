@@ -105,8 +105,8 @@ func TestIntegrationTaskloomMCPAccounts(t *testing.T) {
 		}
 
 		text := ev.Message.Content[0].Text
-		if strings.Count(text, "role-") != 1 || !strings.Contains(text, "role-"+id+"\n") {
-			t.Fatal("missing or mixed role for", id)
+		if strings.Contains(text, "role-") || !strings.Contains(text, "same-task") {
+			t.Fatal("expected task wake without inline role for", id)
 		}
 		env := rctx.ResolveEnvelope(ev, rctx.DefaultRoutePolicy(agentkit.SessionScopeChannel))
 		if seen[env.Conversation] || env.Conversation == "" {
