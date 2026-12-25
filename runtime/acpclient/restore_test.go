@@ -100,3 +100,37 @@ func TestTaskloomRestoreDoesNotForkBusySession(t *testing.T) {
 		}
 	}
 }
+
+func TestRestoreActiveWriter(t *testing.T) {
+	ctx := rctx.WithRoute(t.Context(), agentkit.RouteRef{Platform: "taskloom"})
+	params := capacp.SessionRestoreParams{
+		AgentID: "custom-runner", ACPSessionID: "s1",
+		AgentCapabilities: acp.AgentCapabilities{
+			LoadSession:         true,
+			SessionCapabilities: acp.SessionCapabilities{Resume: &acp.SessionResumeCapabilities{}},
+		},
+	}
+	for _, tc := range []struct {
+		thread, reason string
+		code           int
+		fallback       bool
+	}{
+		{"s1", "thread_active_writer", -32600, true},
+		{"s2", "thread_active_writer", -32600, false},
+		{"s1", "other", -32600, false},
+		{"s1", "thread_active_writer", -32603, false},
+	} {
+		rpc := &acp.RequestError{Code: tc.code, Data: map[string]any{"reason": tc.reason, "threadId": tc.thread}}
+		// A successful load would incorrectly reattach to the occupied thread.
+		ok, err := NewRestorer(StrategyAuto).Restore(ctx, &fakeRestoreConn{resumeErr: rpc}, params)
+		if ok || (err == nil) != tc.fallback {
+			t.Errorf("%+v: restored=%v err=%v", tc, ok, err)
+		}
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	rpc := &acp.RequestError{Code: -32600, Data: map[string]any{"reason": "thread_active_writer", "threadId": "s1"}}
+	if ok, err := NewRestorer(StrategyLoad).Restore(cancelled, &fakeRestoreConn{loadErr: rpc}, params); ok || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled restore: %v, %v", ok, err)
+	}
+}

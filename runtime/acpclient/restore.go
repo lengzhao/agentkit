@@ -65,8 +65,18 @@ func (r *Restorer) Restore(ctx context.Context, conn capacp.SessionRestoreConn, 
 			} else {
 				slog.Debug("acp-remote: session restore failed", "method", m, "session_id", params.HarnessSessionID, "acp_session_id", params.ACPSessionID, "err", err)
 			}
-			if rctx.RouteRefFromContext(ctx).Platform == "taskloom" && !sessionUnavailable(err) {
-				return false, err
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			if rctx.RouteRefFromContext(ctx).Platform == "taskloom" {
+				// Both resume and load target the same writer lock. Let the
+				// bridge decide whether a fresh session is permitted.
+				if activeWriter(err, params.ACPSessionID) {
+					return false, nil
+				}
+				if !sessionUnavailable(err) {
+					return false, err
+				}
 			}
 			lastErr = err
 			continue
@@ -150,4 +160,13 @@ func sessionUnavailable(err error) bool {
 		}
 	}
 	return false
+}
+
+func activeWriter(err error, id acp.SessionId) bool {
+	var rpc *acp.RequestError
+	if id == "" || !errors.As(err, &rpc) || rpc.Code != -32600 {
+		return false
+	}
+	data, ok := rpc.Data.(map[string]any)
+	return ok && data["reason"] == "thread_active_writer" && data["threadId"] == string(id)
 }
