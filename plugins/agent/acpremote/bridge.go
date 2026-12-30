@@ -44,6 +44,7 @@ type acpPromptResponse struct {
 }
 
 type bridge struct {
+	preferences    capacp.RuntimePreferences
 	cfg            Config
 	workspace      workspace.Service
 	fs             filesystem.Service
@@ -174,8 +175,9 @@ func (b *bridge) bindDir(context.Context) (string, error) {
 
 // A bridge owns one harness session; reconnecting creates a new subprocess binding.
 type remoteSession struct {
-	local  agentkit.SessionID
-	remote acp.SessionId
+	revision int64
+	local    agentkit.SessionID
+	remote   acp.SessionId
 }
 
 func (proc *subprocess) trackSession(sessionID agentkit.SessionID, acpSessionID acp.SessionId) {
@@ -265,6 +267,25 @@ func (b *bridge) openSession(ctx context.Context, sessionID agentkit.SessionID, 
 	if err != nil {
 		return "", err
 	}
+	var pref capacp.RuntimeChoice
+	if b.preferences != nil {
+		pref, err = b.preferences.Preferences(ctx, string(agentID))
+		if err != nil {
+			return "", fmt.Errorf("resolve runtime preferences: %w", err)
+		}
+	}
+	// Reusing an existing ACP session after clearing a preference could
+	// silently retain a previous explicit model. Never change an active turn.
+	if old := proc.session.Load(); old != nil && old.revision != pref.Revision {
+		if required != "" || b.currentTurn() != nil {
+			return "", fmt.Errorf("ACP preferences changed; retry after the active turn")
+		}
+		b.releaseSubprocess()
+		proc, err = b.ensureConn(ctx)
+		if err != nil {
+			return "", err
+		}
+	}
 	if session := proc.session.Load(); session != nil {
 		if required != "" && session.remote != required {
 			return "", fmt.Errorf("ACP session changed during recovery")
@@ -297,7 +318,7 @@ func (b *bridge) openSession(ctx context.Context, sessionID agentkit.SessionID, 
 
 	if bind, ok, err := loadACPSessionBind(ctx, b.fs, bindPath); err != nil {
 		return "", err
-	} else if ok && (required == "" || required == bind.ACPSessionID) && bind.ProcessScope == proc.scope && bind.Cwd == cwd && bind.ContextEpoch == execution.Epoch {
+	} else if ok && bind.PreferenceRevision == pref.Revision && (required == "" || required == bind.ACPSessionID) && bind.ProcessScope == proc.scope && bind.Cwd == cwd && bind.ContextEpoch == execution.Epoch {
 		restorer := b.sessionRestore
 		if restorer == nil {
 			restorer = acpclient.NewRestorer(acpclient.StrategyResume)
@@ -316,10 +337,10 @@ func (b *bridge) openSession(ctx context.Context, sessionID agentkit.SessionID, 
 			return "", wrapped
 		}
 		if restored {
-			if err := b.applySessionConfig(ctx, proc, bind.ACPSessionID, nil); err != nil {
+			if err := b.applySessionConfig(ctx, proc, bind.ACPSessionID, nil, pref); err != nil {
 				return "", err
 			}
-			proc.trackSession(sessionID, bind.ACPSessionID)
+			proc.session.Store(&remoteSession{local: sessionID, remote: bind.ACPSessionID, revision: pref.Revision})
 			return bind.ACPSessionID, nil
 		}
 	}
@@ -341,13 +362,13 @@ func (b *bridge) openSession(ctx context.Context, sessionID agentkit.SessionID, 
 		return "", wrapped
 	}
 	proc.updateConfig(resp.ConfigOptions)
-	if err := b.applySessionConfig(ctx, proc, resp.SessionId, defaults); err != nil {
+	if err := b.applySessionConfig(ctx, proc, resp.SessionId, defaults, pref); err != nil {
 		return "", err
 	}
-	proc.trackSession(sessionID, resp.SessionId)
+	proc.session.Store(&remoteSession{local: sessionID, remote: resp.SessionId, revision: pref.Revision})
 
 	taskSession := rctx.RouteRefFromContext(ctx).Platform == "taskloom"
-	bind := acpSessionBind{
+	bind := acpSessionBind{PreferenceRevision: pref.Revision,
 
 		AgentID:      agentID,
 		ACPSessionID: resp.SessionId,

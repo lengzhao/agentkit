@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	capacp "github.com/lengzhao/agentkit/cap/acp"
+	"log/slog"
 	"os"
 	"sort"
 	"strings"
@@ -333,8 +335,60 @@ func (c acpCommand) showGlobalConfig(defaults globalConfigOptions, args acpComma
 
 // applySessionConfig overlays the deployment's choices without modifying
 // persisted slash-command defaults. On restore only explicit choices apply.
-func (b *bridge) applySessionConfig(ctx context.Context, proc *subprocess, remote acp.SessionId, defaults globalConfigOptions) error {
-	if len(defaults) == 0 && b.cfg.Model == "" && b.cfg.Effort == "" {
+// InspectPreferences uses a disposable ACP session without MCP servers,
+// conversation history, persisted defaults or a model prompt. It returns the
+// advertised choices even if the requested value was rejected.
+func (a *Runtime) InspectPreferences(ctx context.Context, pref capacp.RuntimeChoice) (capacp.RuntimeObservation, error) {
+	var obs capacp.RuntimeObservation
+	if pref.Revision < 1 {
+		return obs, fmt.Errorf("missing preference revision")
+	}
+	b := newBridge(a.cfg, a.workspace, a.fs, nil, nil, a.telemetry, a.sandbox, nil)
+	defer b.Close()
+	proc, err := b.ensureConn(ctx)
+	if err != nil {
+		return obs, err
+	}
+	cwd, err := b.resolveCwd(ctx)
+	if err != nil {
+		return obs, err
+	}
+	resp, err := proc.conn.NewSession(ctx, acp.NewSessionRequest{Cwd: cwd, McpServers: []acp.McpServer{}})
+	if err != nil {
+		return obs, wrapACPStageError("session/new (inspection)", err)
+	}
+	proc.updateConfig(resp.ConfigOptions)
+	err = b.configure(ctx, proc, resp.SessionId, nil, pref)
+	return currentObservation(proc, err), err
+}
+
+func currentObservation(proc *subprocess, err error) capacp.RuntimeObservation {
+	options, _ := proc.configSnapshot()
+	obs := observeOptions(options)
+	obs.Confirmed = err == nil
+	return obs
+}
+
+func (b *bridge) applySessionConfig(ctx context.Context, proc *subprocess, remote acp.SessionId, defaults globalConfigOptions, pref capacp.RuntimeChoice) error {
+	err := b.configure(ctx, proc, remote, defaults, pref)
+	if pref.Revision > 0 {
+		if feedbackErr := b.preferences.ObservePreferences(ctx, pref, currentObservation(proc, err)); feedbackErr != nil {
+			slog.Warn("ACP preference feedback unavailable", "revision", pref.Revision)
+		}
+	}
+	return err
+}
+
+func (b *bridge) configure(ctx context.Context, proc *subprocess, remote acp.SessionId, defaults globalConfigOptions, pref capacp.RuntimeChoice) error {
+	model, effort := b.cfg.Model, b.cfg.Effort
+	if pref.Revision > 0 {
+		// Do not persist a host choice as a global slash-command default.
+		defaults = nil
+		if pref.Model != "" {
+			model, effort = pref.Model, pref.Effort
+		}
+	}
+	if len(defaults) == 0 && model == "" && effort == "" {
 		return nil
 	}
 	options, _ := proc.configSnapshot()
@@ -342,7 +396,7 @@ func (b *bridge) applySessionConfig(ctx context.Context, proc *subprocess, remot
 		defaults = globalConfigOptions{}
 	}
 	for _, setting := range []struct{ target, category, value string }{
-		{"model", "model", b.cfg.Model}, {"effort", "thought_level", b.cfg.Effort},
+		{"model", "model", model}, {"effort", "thought_level", effort},
 	} {
 		if setting.value == "" {
 			continue
@@ -361,7 +415,7 @@ func (b *bridge) applySessionConfig(ctx context.Context, proc *subprocess, remot
 	if err != nil {
 		return err
 	}
-	for target, want := range map[string]string{"model": b.cfg.Model, "effort": b.cfg.Effort} {
+	for target, want := range map[string]string{"model": model, "effort": effort} {
 		if want != "" {
 			choice := subcommandConfigOption(actual, target)
 			if choice == nil || string(choice.CurrentValue) != want {
@@ -370,4 +424,23 @@ func (b *bridge) applySessionConfig(ctx context.Context, proc *subprocess, remot
 		}
 	}
 	return nil
+}
+
+func observeOptions(options []acp.SessionConfigOption) capacp.RuntimeObservation {
+	var obs capacp.RuntimeObservation
+	for _, entry := range []struct {
+		target  string
+		value   *string
+		choices *[]string
+	}{
+		{"model", &obs.Model, &obs.Models}, {"effort", &obs.Effort, &obs.Efforts},
+	} {
+		if sel := subcommandConfigOption(options, entry.target); sel != nil {
+			*entry.value = string(sel.CurrentValue)
+			for _, choice := range configChoices(sel) {
+				*entry.choices = append(*entry.choices, string(choice.Value))
+			}
+		}
+	}
+	return obs
 }

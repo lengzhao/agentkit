@@ -108,7 +108,8 @@ func (l LoginConfig) timeout() time.Duration {
 
 // Deps holds injected capabilities for the ACP client side.
 type Deps struct {
-	Workspace workspace.Service `json:"workspace"`
+	Preferences capacp.RuntimePreferences `json:"preferences,omitempty"`
+	Workspace   workspace.Service         `json:"workspace"`
 	// FS stores session resume binds (tenant-relative acp/) and global ACP defaults.
 	FS            filesystem.Service      `json:"fs"`
 	SessionStore  agentkit.SessionStore   `json:"sessionStore,omitempty"`
@@ -227,6 +228,7 @@ func New(cfg Config, deps Deps) (agentkit.Agent, error) {
 	processCtx, processCancel := context.WithCancel(context.Background())
 	newBridge := func() *bridge {
 		b := newBridge(cfg, deps.Workspace, deps.FS, deps.SessionMCP, deps.SessionRestore, deps.Telemetry, sandbox, nil)
+		b.preferences = deps.Preferences
 		b.globalDefaults = &globalConfigStore{fs: deps.FS, agentID: id}
 		return b
 	}

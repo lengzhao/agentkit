@@ -20,11 +20,12 @@ const defaultBindDir = "acp"
 const maxReplayMessages = 40
 
 type acpSessionBind struct {
-	AgentID      agentkit.AgentID `json:"agentId"`
-	ACPSessionID acp.SessionId    `json:"acpSessionId"`
-	Cwd          string           `json:"cwd"`
-	ProcessScope string           `json:"processScope,omitempty"`
-	ContextEpoch string           `json:"contextEpoch,omitempty"`
+	PreferenceRevision int64            `json:"preference_revision,omitempty"`
+	AgentID            agentkit.AgentID `json:"agentId"`
+	ACPSessionID       acp.SessionId    `json:"acpSessionId"`
+	Cwd                string           `json:"cwd"`
+	ProcessScope       string           `json:"processScope,omitempty"`
+	ContextEpoch       string           `json:"contextEpoch,omitempty"`
 }
 
 func acpSessionBindPath(bindDir string, sessionID agentkit.SessionID, agentID agentkit.AgentID) (string, error) {

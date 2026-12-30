@@ -62,6 +62,7 @@
 
 | deps 字段 | 类型 | 说明 |
 |---|---|---|
+| `preferences` | `acp.RuntimePreferences` |  |
 | `workspace`（必填） | `workspace.Service` |  |
 | `fs`（必填） | `filesystem.Service` | FS stores session resume binds (tenant-relative acp/) and global ACP defaults. |
 | `sessionStore` | `agentkit.SessionStore` |  |

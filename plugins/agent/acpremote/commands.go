@@ -228,6 +228,13 @@ func (c acpCommand) CommandExec(ctx context.Context, args string) (out string, c
 	if parsed.action == "show" {
 		return c.show(options, initial, id), nil
 	}
+	if session := proc.session.Load(); session != nil && session.revision > 0 {
+		for _, target := range []string{"model", "effort"} {
+			if opt := subcommandConfigOption(options, target); opt != nil && string(opt.Id) == id {
+				return "", fmt.Errorf("managed %s must be changed in the Agent profile", target)
+			}
+		}
+	}
 	if parsed.action == "reset" {
 		value, ok := initial[id]
 		if !ok {
