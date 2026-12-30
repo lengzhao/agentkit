@@ -123,3 +123,27 @@ func TestCanceledSubmissionReleasesStaging(t *testing.T) {
 	s.wait(time.Second)
 	assertStagingReleased(t, event)
 }
+
+type retiringFeed struct {
+	agentkit.Platform
+	cancel context.CancelFunc
+	event  agentkit.MessageEvent
+}
+
+func (f retiringFeed) Receive(context.Context) (agentkit.MessageEvent, error) {
+	f.cancel()
+	return f.event, nil
+}
+
+func TestWithdrawDuringReceiveReleasesLateEvent(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	event := stagedEvent(t)
+	r := &Root{platform: retiringFeed{cancel: cancel, event: event}}
+	done := make(chan error, 1)
+	r.receiveLoop(ctx, nil, done, false)
+	if err := <-done; err != context.Canceled {
+		t.Fatal(err)
+	}
+	assertStagingReleased(t, event)
+}

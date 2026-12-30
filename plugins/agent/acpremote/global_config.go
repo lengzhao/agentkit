@@ -437,8 +437,15 @@ func observeOptions(options []acp.SessionConfigOption) capacp.RuntimeObservation
 	} {
 		if sel := subcommandConfigOption(options, entry.target); sel != nil {
 			*entry.value = string(sel.CurrentValue)
+			// Grouped ACP menus may repeat the current model under favorites.
+			seen := make(map[string]bool)
 			for _, choice := range configChoices(sel) {
-				*entry.choices = append(*entry.choices, string(choice.Value))
+				id := string(choice.Value)
+				if strings.TrimSpace(id) == "" || seen[id] {
+					continue
+				}
+				seen[id] = true
+				*entry.choices = append(*entry.choices, id)
 			}
 		}
 	}

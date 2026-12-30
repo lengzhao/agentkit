@@ -91,3 +91,19 @@ func TestPreferenceInspectionDoesNotConfigureChat(t *testing.T) {
 		t.Fatal(out, err)
 	}
 }
+
+func TestDiscoveryBeforeFirstTurn(t *testing.T) {
+	a, _ := configTestRuntime(t, "claude", "supported")
+	got, err := a.InspectPreferences(t.Context(), acp.RuntimeChoice{Revision: 1})
+	if err != nil || !got.Confirmed || got.Model != "sonnet" || len(got.Models) < 2 {
+		t.Fatal(got, err)
+	}
+	got, err = a.InspectPreferences(t.Context(), acp.RuntimeChoice{Revision: 1, Model: "opus"})
+	if err != nil || got.Model != "opus" || len(got.Efforts) == 0 {
+		t.Fatal(got, err)
+	}
+	again, err := a.InspectPreferences(t.Context(), acp.RuntimeChoice{Revision: 1})
+	if err != nil || again.Model != "sonnet" {
+		t.Fatal(again, err)
+	}
+}

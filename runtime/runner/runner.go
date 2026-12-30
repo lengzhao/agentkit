@@ -276,6 +276,13 @@ func (r *Root) receiveLoop(ctx context.Context, sched *scheduler, done chan<- er
 			done <- err
 			return
 		}
+		// A host may withdraw an Agent while Receive is returning a wake.
+		// Never schedule the late event on an already retired runner.
+		if err := ctx.Err(); err != nil {
+			common.ReleaseInboundUploads(event)
+			done <- err
+			return
+		}
 		r.handleInbound(ctx, sched, event)
 	}
 }
