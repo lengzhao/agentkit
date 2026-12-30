@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -23,6 +24,9 @@ func (s *Sandbox) WrapArgv(ctx context.Context, workDir string, inner []string) 
 	if !s.on {
 		return inner, nil
 	}
+	if s.preserveIdentity && !s.roFloorFlag {
+		return nil, fmt.Errorf("sandbox: preserveIdentity requires native --remount-ro")
+	}
 	v, err := s.renderCall(ctx)
 	if err != nil {
 		return nil, err
@@ -32,13 +36,8 @@ func (s *Sandbox) WrapArgv(ctx context.Context, workDir string, inner []string) 
 		"--die-with-parent",
 		"--new-session",
 		"--unshare-user",
-		// Map to uid/gid 0 inside the sandbox: the userns creator already holds
-		// all caps in the namespace; mapping to 0 just lets userland euid
-		// checks of tools like mount(8) pass (the ro remount depends on it).
-		// On the host everything still runs as the real uid (e.g. devops:1020);
-		// the privilege surface is unchanged.
-		"--uid", "0",
-		"--gid", "0",
+		"--uid", sandboxID(s.preserveIdentity, os.Getuid()),
+		"--gid", sandboxID(s.preserveIdentity, os.Getgid()),
 		"--unshare-ipc",
 		"--unshare-uts",
 		// pid namespace: host processes are invisible and unkillable from the
@@ -203,7 +202,18 @@ func (s *Sandbox) WrapArgv(ctx context.Context, workDir string, inner []string) 
 // namespace — when the container's /proc has locked mounts (e.g. Docker masks
 // /proc/kcore by default) the kernel rejects it (EPERM) and procBind=true is
 // returned so the caller degrades to --ro-bind /proc /proc.
+func sandboxID(preserve bool, id int) string {
+	if preserve {
+		return strconv.Itoa(id)
+	}
+	return "0"
+}
+
 func probeBwrap() (procBind, roFloorFlag bool, err error) {
+	return probeBwrapIdentity(false)
+}
+
+func probeBwrapIdentity(preserve bool) (procBind, roFloorFlag bool, err error) {
 	bin, err := exec.LookPath("bwrap")
 	if err != nil {
 		return false, false, fmt.Errorf("bwrap not found in PATH")
@@ -211,7 +221,7 @@ func probeBwrap() (procBind, roFloorFlag bool, err error) {
 	probe := func(args ...string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		args = append([]string{"--unshare-user", "--uid", "0", "--gid", "0", "--unshare-pid"}, args...)
+		args = append([]string{"--unshare-user", "--uid", sandboxID(preserve, os.Getuid()), "--gid", sandboxID(preserve, os.Getgid()), "--unshare-pid"}, args...)
 		if out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput(); err != nil {
 			return fmt.Errorf("%w (%s)", err, strings.TrimSpace(string(out)))
 		}
